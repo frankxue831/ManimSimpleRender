@@ -21,6 +21,110 @@ import tokenize
 from . import digest, load_timeline, pairs, _verify_file
 
 MARKER = re.compile(r"^\s*# scene:(start|end) ([a-z][a-z0-9_-]*)\s*$")
+SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _valid_sha256(value):
+    return type(value) is str and SHA256_RE.fullmatch(value) is not None
+
+
+def _write_exclusive_json(path, data):
+    target = Path(path).expanduser().absolute()
+    if target.exists() or target.is_symlink():
+        raise FileExistsError("record path already exists: " + str(target))
+    payload = (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode(
+        "utf-8"
+    )
+    fd, tmp_name = tempfile.mkstemp(prefix=".revision-record-", dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+        os.link(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    return target.resolve(strict=True)
+
+
+def _replace_json(path, data, *, mode=None):
+    target = Path(path).expanduser().resolve(strict=True)
+    payload = (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode(
+        "utf-8"
+    )
+    fd, tmp_name = tempfile.mkstemp(prefix=".revision-tmp-", dir=target.parent)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+        if mode is not None and os.name == "posix":
+            os.chmod(tmp, mode)
+        tmp.replace(target)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return target
+
+
+def _load_apply_record(path):
+    candidate = Path(path).expanduser()
+    if candidate.is_symlink() or not candidate.is_file():
+        raise ValueError("apply record must be a regular, non-symlink file")
+    rec_path = candidate.resolve(strict=True)
+    data = read(rec_path)
+    expected = {"version", "operation", "baseline", "source", "timeline", "targets"}
+    if (
+        not isinstance(data, dict)
+        or set(data) != expected
+        or type(data["version"]) is not int
+        or data["version"] != 1
+        or data["operation"] != "revision_apply"
+    ):
+        raise ValueError("invalid revision apply record schema")
+    base = data["baseline"]
+    if (
+        not isinstance(base, dict)
+        or set(base) != {"snapshot", "snapshot_sha256"}
+        or type(base["snapshot"]) is not str
+        or not Path(base["snapshot"]).is_absolute()
+        or not _valid_sha256(base["snapshot_sha256"])
+    ):
+        raise ValueError("invalid baseline section in apply record")
+    src = data["source"]
+    if (
+        not isinstance(src, dict)
+        or set(src) != {"path", "before_sha256", "after_sha256"}
+        or type(src["path"]) is not str
+        or not Path(src["path"]).is_absolute()
+        or not _valid_sha256(src["before_sha256"])
+        or not _valid_sha256(src["after_sha256"])
+    ):
+        raise ValueError("invalid source section in apply record")
+    tl = data["timeline"]
+    if (
+        not isinstance(tl, dict)
+        or set(tl)
+        != {"path", "before_sha256", "previous_expected_sha256", "expected_current_sha256"}
+        or type(tl["path"]) is not str
+        or not Path(tl["path"]).is_absolute()
+        or not _valid_sha256(tl["before_sha256"])
+        or not _valid_sha256(tl["previous_expected_sha256"])
+        or not _valid_sha256(tl["expected_current_sha256"])
+    ):
+        raise ValueError("invalid timeline section in apply record")
+    targets = data["targets"]
+    if (
+        not isinstance(targets, list)
+        or not targets
+        or any(type(item) is not str or not item for item in targets)
+    ):
+        raise ValueError("invalid targets in apply record")
+    return data, rec_path
 
 
 def read(path):
@@ -362,7 +466,7 @@ def _outside_targets(source, ranges, targets):
     return source
 
 
-def apply(plan, edits):
+def apply(plan, edits, *, record_path=None):
     if (
         not isinstance(plan, dict)
         or not isinstance(plan.get("target"), str)
@@ -395,7 +499,8 @@ def apply(plan, edits):
         raise ValueError("acknowledgement includes unknown dependent")
     if not set(expected_dependents).issubset(acknowledgements):
         raise ValueError("dependent scenes require explicit acknowledgement and regression checks")
-    src = Path(b["source"]).read_bytes().decode("utf-8")
+    raw_src = Path(b["source"]).read_bytes()
+    src = raw_src.decode("utf-8")
     ranges = regions(src)
     updated = src
     for name in sorted(edits, key=lambda n: ranges[n][0], reverse=True):
@@ -410,28 +515,67 @@ def apply(plan, edits):
         raise ValueError("replacement changed markers or source outside scope")
     if updated == src:
         raise ValueError("no change")
+    updated_bytes = updated.encode("utf-8")
+    before_source_sha = hashlib.sha256(raw_src).hexdigest()
+    after_source_sha = hashlib.sha256(updated_bytes).hexdigest()
+    before_timeline_sha = b["files"][b["timeline"]]["sha256"]
     target = Path(b["source"])
+    if record_path is not None:
+        rec_candidate = Path(record_path).expanduser().absolute()
+        if rec_candidate.exists() or rec_candidate.is_symlink():
+            raise FileExistsError("record path already exists: " + str(rec_candidate))
+        tracked = {Path(p).resolve() for p in b["files"]} | {path}
+        if rec_candidate.parent.resolve(strict=True) / rec_candidate.name in tracked:
+            raise ValueError("record path must not collide with snapshot or tracked project files")
     fd, name = tempfile.mkstemp(prefix=".scene-revision-", dir=target.parent)
     os.close(fd)
     tmp = Path(name)
+    saved_record = None
     try:
-        tmp.write_bytes(updated.encode("utf-8"))
+        tmp.write_bytes(updated_bytes)
         check_static(b)
         for p in (b["source"], b["timeline"]):
             if digest(p) != b["files"][p]["sha256"]:
                 raise ValueError("stale baseline: inputs changed before replacement")
+        if record_path is not None:
+            record_data = {
+                "version": 1,
+                "operation": "revision_apply",
+                "baseline": {
+                    "snapshot": str(path),
+                    "snapshot_sha256": digest(path),
+                },
+                "source": {
+                    "path": str(target.resolve()),
+                    "before_sha256": before_source_sha,
+                    "after_sha256": after_source_sha,
+                },
+                "timeline": {
+                    "path": str(Path(b["timeline"]).resolve()),
+                    "before_sha256": before_timeline_sha,
+                    "previous_expected_sha256": before_timeline_sha,
+                    "expected_current_sha256": before_timeline_sha,
+                },
+                "targets": list(plan["scope"]),
+            }
+            # Write-ahead: persist applied.json before replacing source.py so a crash
+            # between record creation and replacement stays recoverable via restore --record.
+            saved_record = _write_exclusive_json(record_path, record_data)
         tmp.replace(target)
     finally:
         tmp.unlink(missing_ok=True)
-    return {
+    result = {
         "feedback": plan["feedback"],
         "target": plan["target"],
         "snapshot": str(path),
-        "before_source_sha256": hashlib.sha256(src.encode()).hexdigest(),
+        "before_source_sha256": before_source_sha,
         "after_source_sha256": digest(target),
         "semantic_author": "caller/assistant",
         "scope": plan["scope"],
     }
+    if saved_record is not None:
+        result["record"] = str(saved_record)
+    return result
 
 
 def check_scope(snapshot, targets):
@@ -720,13 +864,193 @@ def audit(snapshot, candidate_receipt, targets, *, localize_frames=False):
     return result
 
 
-def restore(snapshot, current_receipt):
+def _format_frame_time(frame_index, fps):
+    if frame_index % fps == 0:
+        return frame_index // fps
+    return float(Fraction(frame_index, fps))
+
+
+def _format_fraction_time(value):
+    if value.denominator == 1:
+        return int(value)
+    return float(value)
+
+
+def timeline_shift(timeline_path, target, delta_frames, fps, *, record_path=None):
+    """Deterministically shift one target segment end and all downstream segments."""
+    if type(fps) is not int or not 1 <= fps <= 240:
+        raise ValueError("fps must be an integer from 1 to 240")
+    if type(delta_frames) is not int or delta_frames == 0:
+        raise ValueError("delta_frames must be a nonzero integer")
+    tl_path = Path(timeline_path).expanduser().resolve(strict=True)
+    raw = tl_path.read_bytes()
+    before_sha = hashlib.sha256(raw).hexdigest()
+    tl = load_timeline(raw)
+    segments = tl["segments"]
+    labels = [seg["label"] for seg in segments]
+    if target not in labels:
+        raise ValueError("unknown target segment: " + str(target))
+    target_idx = labels.index(target)
+
+    from .frame_clock import frame_coordinate
+
+    bounds = []
+    previous_frame = 0
+    for seg in segments:
+        _, start_frame, start_err, start_lim = frame_coordinate(seg["start"], fps)
+        _, end_frame, end_err, end_lim = frame_coordinate(seg["end"], fps)
+        if start_err > start_lim or end_err > end_lim:
+            raise ValueError(
+                f"segment {seg['label']} boundaries do not align to {fps} fps frame grid"
+            )
+        if start_frame != previous_frame or end_frame <= start_frame:
+            raise ValueError(f"segment {seg['label']} frame bounds are non-contiguous or empty")
+        bounds.append((start_frame, end_frame))
+        previous_frame = end_frame
+
+    delta = Fraction(delta_frames, fps)
+    new_segments = []
+    for idx, (seg, (start_frame, end_frame)) in enumerate(zip(segments, bounds)):
+        updated_seg = {"label": seg["label"]}
+        if idx < target_idx:
+            updated_seg["start"] = seg["start"]
+            updated_seg["end"] = seg["end"]
+            if "samples" in seg:
+                updated_seg["samples"] = list(seg["samples"])
+        elif idx == target_idx:
+            new_end_frame = end_frame + delta_frames
+            if new_end_frame <= start_frame:
+                raise ValueError("shifted target segment duration must stay positive")
+            new_start = _format_frame_time(start_frame, fps)
+            new_end = _format_frame_time(new_end_frame, fps)
+            updated_seg["start"] = new_start
+            updated_seg["end"] = new_end
+            if "samples" in seg:
+                samples = list(seg["samples"])
+                if any(not new_start < sample < new_end for sample in samples):
+                    raise ValueError("target segment sample falls outside shifted boundaries")
+                updated_seg["samples"] = samples
+        else:
+            new_start_frame = start_frame + delta_frames
+            new_end_frame = end_frame + delta_frames
+            new_start = _format_frame_time(new_start_frame, fps)
+            new_end = _format_frame_time(new_end_frame, fps)
+            updated_seg["start"] = new_start
+            updated_seg["end"] = new_end
+            if "samples" in seg:
+                shifted_samples = [
+                    _format_fraction_time(Fraction(str(sample)) + delta)
+                    for sample in seg["samples"]
+                ]
+                if shifted_samples != sorted(set(shifted_samples)) or any(
+                    not new_start < sample < new_end for sample in shifted_samples
+                ):
+                    raise ValueError(
+                        f"shifted samples in {seg['label']} do not remain strictly inside segment"
+                    )
+                updated_seg["samples"] = shifted_samples
+        new_segments.append(updated_seg)
+
+    final_end_frame = bounds[-1][1] + delta_frames
+    if final_end_frame > 600 * fps:
+        raise ValueError("shifted timeline exceeds 600s limit")
+    updated_tl = {"version": 1, "segments": new_segments}
+    updated_bytes = (
+        json.dumps(updated_tl, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    ).encode("utf-8")
+    load_timeline(updated_bytes)
+    after_sha = hashlib.sha256(updated_bytes).hexdigest()
+
+    exact_decimal = all(
+        (Fraction(str(seg[key])) * fps).denominator == 1
+        for seg in new_segments
+        for key in ("start", "end")
+    )
+    saved_record = None
+    if record_path is not None:
+        rec, rec_path = _load_apply_record(record_path)
+        if Path(rec["timeline"]["path"]).resolve() != tl_path:
+            raise ValueError("timeline path disagrees with apply record")
+        if before_sha != rec["timeline"]["expected_current_sha256"]:
+            raise ValueError("current timeline differs from apply record expected_current_sha256")
+        # Write-ahead: update applied.json before replacing timeline.json so a crash
+        # between the two writes remains recoverable via restore --record.
+        rec["timeline"]["previous_expected_sha256"] = before_sha
+        rec["timeline"]["expected_current_sha256"] = after_sha
+        saved_record = _replace_json(rec_path, rec, mode=0o600)
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".scene-timeline-", dir=tl_path.parent)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(updated_bytes)
+        if digest(tl_path) != before_sha:
+            raise ValueError("timeline changed before replacement")
+        tmp.replace(tl_path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    result = {
+        "timeline": str(tl_path),
+        "target": target,
+        "delta_frames": delta_frames,
+        "fps": fps,
+        "delta_seconds": str(delta),
+        "before_timeline_sha256": before_sha,
+        "after_timeline_sha256": digest(tl_path),
+        "exact_decimal_boundaries": exact_decimal,
+        "segments": new_segments,
+        "notice": (
+            "All shifted segment boundaries are exact decimals on the frame grid."
+            if exact_decimal
+            else (
+                "Non-terminating decimal boundaries align within the 8-ULP tolerance of traced "
+                "revision.audit; untraced revision.verify requires exact decimal frame boundaries."
+            )
+        ),
+    }
+    if saved_record is not None:
+        result["record"] = str(saved_record)
+    return result
+
+
+def restore(snapshot, current_receipt=None, *, record_path=None):
+    if (current_receipt is None) == (record_path is None):
+        raise ValueError("restore requires exactly one of current_receipt or record_path")
     b, path = baseline(snapshot)
     check_static(b)
-    r = recorded(current_receipt)
-    for key, sha in [("source", "source_sha256"), ("timeline", "timeline_sha256")]:
-        if digest(b[key]) != r[sha]:
-            raise ValueError("current files differ from guarded candidate")
+    if record_path is not None:
+        rec, rec_path = _load_apply_record(record_path)
+        if Path(rec["baseline"]["snapshot"]).resolve(strict=True) != path or rec["baseline"][
+            "snapshot_sha256"
+        ] != digest(path):
+            raise ValueError("apply record does not match baseline snapshot")
+        if (
+            Path(rec["source"]["path"]).resolve() != Path(b["source"]).resolve()
+            or Path(rec["timeline"]["path"]).resolve() != Path(b["timeline"]).resolve()
+            or rec["source"]["before_sha256"] != b["files"][b["source"]]["sha256"]
+            or rec["timeline"]["before_sha256"] != b["files"][b["timeline"]]["sha256"]
+        ):
+            raise ValueError("apply record paths or baseline hashes disagree with snapshot")
+        allowed_source = {rec["source"]["before_sha256"], rec["source"]["after_sha256"]}
+        allowed_timeline = {
+            rec["timeline"]["before_sha256"],
+            rec["timeline"]["previous_expected_sha256"],
+            rec["timeline"]["expected_current_sha256"],
+        }
+        if (
+            digest(b["source"]) not in allowed_source
+            or digest(b["timeline"]) not in allowed_timeline
+        ):
+            raise ValueError(
+                "conflict: current source or timeline differs from apply record; "
+                "refusing to overwrite manual edits"
+            )
+    else:
+        r = recorded(current_receipt)
+        for key, sha in [("source", "source_sha256"), ("timeline", "timeline_sha256")]:
+            if digest(b[key]) != r[sha]:
+                raise ValueError("current files differ from guarded candidate")
     for key in ("source", "timeline"):
         shutil.copyfile(path.parent / b["files"][b[key]]["copy"], b[key])
     for key in ("source", "timeline"):
@@ -734,15 +1058,19 @@ def restore(snapshot, current_receipt):
             raise ValueError(
                 "restore verification failed for " + key + "; files may be partially restored"
             )
-    return {
+    result = {
         "restored_from": str(path),
         "source_sha256": digest(b["source"]),
         "timeline_sha256": digest(b["timeline"]),
-        "retained_candidate_receipt": str(current_receipt),
     }
+    if record_path is not None:
+        result["retained_apply_record"] = str(rec_path)
+    else:
+        result["retained_candidate_receipt"] = str(current_receipt)
+    return result
 
 
-def main():
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="action", required=True)
     c = sub.add_parser("capture")
@@ -762,6 +1090,13 @@ def main():
     a = sub.add_parser("apply")
     a.add_argument("--plan", required=True)
     a.add_argument("--edits", required=True)
+    a.add_argument("--record", help="Write-ahead apply record JSON path (must not exist)")
+    ts = sub.add_parser("timeline-shift")
+    ts.add_argument("--timeline", required=True)
+    ts.add_argument("--target", required=True)
+    ts.add_argument("--delta-frames", required=True, type=int)
+    ts.add_argument("--fps", required=True, type=int)
+    ts.add_argument("--record", help="Optional apply record JSON to update write-ahead")
     v = sub.add_parser("verify")
     v.add_argument("--baseline", required=True)
     v.add_argument("--run", required=True)
@@ -773,8 +1108,10 @@ def main():
     audit_parser.add_argument("--localize-frames", action="store_true")
     r = sub.add_parser("restore")
     r.add_argument("--baseline", required=True)
-    r.add_argument("--run", required=True)
-    args = p.parse_args()
+    restore_guard = r.add_mutually_exclusive_group(required=True)
+    restore_guard.add_argument("--run")
+    restore_guard.add_argument("--record")
+    args = p.parse_args(argv)
     try:
         if args.action == "capture":
             result = {
@@ -785,7 +1122,15 @@ def main():
         elif args.action == "locate":
             result = locate(args.baseline, args.target, args.feedback, args.acknowledge)
         elif args.action == "apply":
-            result = apply(read(args.plan), read(args.edits))
+            result = apply(read(args.plan), read(args.edits), record_path=args.record)
+        elif args.action == "timeline-shift":
+            result = timeline_shift(
+                args.timeline,
+                args.target,
+                args.delta_frames,
+                args.fps,
+                record_path=args.record,
+            )
         elif args.action == "verify":
             result = verify(args.baseline, args.run, [args.target])
         elif args.action == "audit":
@@ -793,7 +1138,7 @@ def main():
                 args.baseline, args.run, [args.target], localize_frames=args.localize_frames
             )
         else:
-            result = restore(args.baseline, args.run)
+            result = restore(args.baseline, args.run, record_path=args.record)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 2 if args.action == "audit" and result["status"] != "unchanged_non_target" else 0
     except (ValueError, KeyError, OSError, subprocess.SubprocessError) as e:

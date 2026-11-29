@@ -157,12 +157,14 @@ python -m scene_production.revision locate \
 #   --baseline versions/version-ID/snapshot.json --target lookup \
 #   --feedback "Explain the heap access" --acknowledge summary --acknowledge tail > plan.json
 
-# 4. Apply target replacement body -> edits.json replaces lines strictly between markers
-python -m scene_production.revision apply --plan plan.json --edits edits.json
+# 4. Apply target replacement body (pass --record for safe rollback if candidate render fails)
+python -m scene_production.revision apply --plan plan.json --edits edits.json \
+  --record applied.json
 
-# 5. If section duration changed, update timeline.json AFTER apply and BEFORE re-render:
-#    shift subsequent non-target segments' start/end/samples by the target delta
-#    so segment label order and non-target durations stay identical, with samples inside [start, end].
+# 5. If section duration changed, shift timeline.json deterministically AFTER apply and BEFORE re-render:
+python -m scene_production.revision timeline-shift \
+  --timeline timeline.json --target lookup --delta-frames 48 --fps 24 \
+  --record applied.json
 
 # 6. Render full candidate scene
 python -m scene_production --scene-file scene.py --scene Demo \
@@ -251,15 +253,21 @@ After reviewing step 7:
   candidate run to create a new baseline first.
 - **To revise `edits.json` and re-run `apply` against the same baseline**, run
   `restore` first so `source` and `timeline.json` match the baseline snapshot again.
-  (`restore` leaves candidate runs in place; if the candidate render failed before
-  producing a valid `result.json`, restore `source` and `timeline.json` manually from
-  the hash-checked copies named in `snapshot.json`.)
+  (`restore` leaves candidate runs in place. When `apply --record applied.json` was
+  used, `restore --record applied.json` rolls back `source` and any `timeline-shift`
+  updates even if the candidate render failed before producing a valid `result.json`,
+  aborting with a conflict if either file was manually edited outside the record.)
 
 ```sh
 # Roll back a candidate whose result.json exists
 python -m scene_production.revision restore \
   --baseline versions/version-ID/snapshot.json \
   --run runs/candidate/scene-NEW/result.json
+
+# Or roll back after a failed candidate render using the write-ahead apply record
+python -m scene_production.revision restore \
+  --baseline versions/version-ID/snapshot.json \
+  --record applied.json
 ```
 
 ### Retention and restore verification
