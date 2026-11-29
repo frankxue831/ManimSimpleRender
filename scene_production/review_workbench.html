@@ -739,16 +739,42 @@
       return best;
     }
 
-    function seekPlayers(seconds, label = "") {
-      if (typeof seconds !== "number" || !Number.isFinite(seconds)) return;
-      const roles = reviewCase.stage === "comparison" ? ["baseline", "candidate"] : ["baseline"];
-      for (const role of roles) {
-        const video = byId(`${role}-video`);
-        video.pause();
-        video.currentTime = seconds;
+    function seekPlayers(baselineSeconds, label = "", candidateSeconds = baselineSeconds) {
+      const hasBase = typeof baselineSeconds === "number" && Number.isFinite(baselineSeconds);
+      const hasCand = typeof candidateSeconds === "number" && Number.isFinite(candidateSeconds);
+      if (reviewCase.stage === "comparison") {
+        if (hasBase) {
+          const baseVideo = byId("baseline-video");
+          baseVideo.pause();
+          baseVideo.currentTime = baselineSeconds;
+        }
+        if (hasCand) {
+          const candVideo = byId("candidate-video");
+          candVideo.pause();
+          candVideo.currentTime = candidateSeconds;
+        }
+        const suffix = label ? ` (${label})` : "";
+        if (hasBase && hasCand) {
+          if (Math.abs(baselineSeconds - candidateSeconds) > 1e-6) {
+            setText(
+              "seek-status",
+              `Original set to ${timestamp(baselineSeconds)}, Revised set to ${timestamp(candidateSeconds)}${suffix}.`
+            );
+          } else {
+            setText("seek-status", `Both videos set to ${timestamp(baselineSeconds)}${suffix}.`);
+          }
+        } else if (hasBase) {
+          setText("seek-status", `Original video set to ${timestamp(baselineSeconds)}${suffix}.`);
+        } else if (hasCand) {
+          setText("seek-status", `Revised video set to ${timestamp(candidateSeconds)}${suffix}.`);
+        }
+        return;
       }
-      const scope = roles.length === 2 ? "Both videos" : "Video";
-      setText("seek-status", `${scope} set to ${timestamp(seconds)}${label ? ` (${label})` : ""}.`);
+      if (!hasBase) return;
+      const video = byId("baseline-video");
+      video.pause();
+      video.currentTime = baselineSeconds;
+      setText("seek-status", `Video set to ${timestamp(baselineSeconds)}${label ? ` (${label})` : ""}.`);
     }
 
     function showPlayer(role, recording) {
@@ -926,6 +952,17 @@
       return checked ? checked.value : "needs_review";
     }
 
+    function parseOptionalTime(raw) {
+      if (raw === null || raw === undefined) return { ok: true, value: null };
+      const text = String(raw).trim();
+      if (text === "") return { ok: true, value: null };
+      const num = Number(text);
+      if (!Number.isFinite(num) || num < 0) {
+        return { ok: false, error: "must be a finite nonnegative number of seconds" };
+      }
+      return { ok: true, value: num };
+    }
+
     function collectSubmissionFindings() {
       const result = [];
       for (const entry of priorState.values()) {
@@ -935,9 +972,12 @@
             observed: entry.observed.trim(),
             acceptance_question: entry.acceptance_question.trim(),
           };
-          if (entry.section && entry.section.trim()) item.section = entry.section.trim();
-          if (typeof entry.time_seconds === "number" && Number.isFinite(entry.time_seconds)) {
-            item.time_seconds = entry.time_seconds;
+          if (entry.candidate_section && entry.candidate_section.trim()) {
+            item.section = entry.candidate_section.trim();
+          }
+          const parsedTime = parseOptionalTime(entry.candidate_time_input);
+          if (parsedTime.ok && parsedTime.value !== null) {
+            item.time_seconds = parsedTime.value;
           }
           result.push(item);
         }
@@ -1004,15 +1044,28 @@
 
       for (const finding of items) {
         const claimed = claimedSet.has(finding.id);
+        const baseTime = typeof finding.baseline_time_seconds === "number"
+          ? finding.baseline_time_seconds
+          : (typeof finding.time_seconds === "number" ? finding.time_seconds : null);
+        const candTime = typeof finding.candidate_time_seconds === "number"
+          ? finding.candidate_time_seconds
+          : baseTime;
+        const baseSection = finding.baseline_section || finding.section || "";
+        const candSection = finding.candidate_section || finding.section || "";
+        const mapping = finding.position_mapping || "none";
         if (!priorState.has(finding.id)) {
+          // Keep author claims separate from reviewer decisions: every prior finding stays
+          // unresolved until the reviewer explicitly marks it resolved.
           priorState.set(finding.id, {
             finding,
-            resolved: claimed,
+            resolved: false,
             addressed: claimed,
             observed: finding.observed,
             acceptance_question: finding.acceptance_question,
-            section: finding.section || "",
-            time_seconds: typeof finding.time_seconds === "number" ? finding.time_seconds : null,
+            baseline_time_seconds: baseTime,
+            baseline_section: baseSection,
+            candidate_section: candSection,
+            candidate_time_input: candTime !== null ? String(candTime) : "",
           });
         }
         const st = priorState.get(finding.id);
@@ -1029,16 +1082,20 @@
         idSpan.className = "finding-id";
         idSpan.textContent = finding.id;
         idLine.append(idSpan);
-        if (typeof finding.time_seconds === "number") {
+        if (baseTime !== null) {
           const timeEl = document.createElement("time");
-          timeEl.dateTime = `PT${finding.time_seconds}S`;
-          timeEl.textContent = timestamp(finding.time_seconds);
+          timeEl.dateTime = `PT${baseTime}S`;
+          if (reviewCase.stage === "comparison" && candTime !== null && Math.abs(candTime - baseTime) > 1e-6) {
+            timeEl.textContent = `Original ${timestamp(baseTime)} → Candidate ${timestamp(candTime)}`;
+          } else {
+            timeEl.textContent = timestamp(baseTime);
+          }
           idLine.append(timeEl);
         }
-        if (finding.section) {
+        if (baseSection) {
           const secSpan = document.createElement("span");
           secSpan.className = "muted";
-          secSpan.textContent = finding.section;
+          secSpan.textContent = baseSection;
           idLine.append(secSpan);
         }
         const badge = document.createElement("span");
@@ -1053,31 +1110,71 @@
         const q = document.createElement("p");
         q.className = "finding-question";
         q.textContent = `Check: ${finding.acceptance_question}`;
+        let mappingHint = null;
+        if (reviewCase.stage === "comparison" && mapping === "target_section_duration_changed") {
+          mappingHint = document.createElement("p");
+          mappingHint.className = "form-hint";
+          mappingHint.textContent = "This section changed duration in the candidate; verify and adjust the candidate time below if keeping this finding unresolved.";
+        } else if (reviewCase.stage === "comparison" && mapping === "timeline_shifted" && baseTime !== null && candTime !== null) {
+          mappingHint = document.createElement("p");
+          mappingHint.className = "form-hint";
+          mappingHint.textContent = `Mapped from Original ${timestamp(baseTime)} to Candidate ${timestamp(candTime)} using section timelines.`;
+        }
 
         const actions = document.createElement("div");
         actions.className = "finding-actions";
-        if (typeof finding.time_seconds === "number") {
+        if (baseTime !== null || candTime !== null) {
           const seekBtn = document.createElement("button");
           seekBtn.type = "button";
           seekBtn.className = "secondary";
-          seekBtn.textContent = reviewCase.stage === "comparison"
-            ? `Seek both to ${timestamp(finding.time_seconds)}`
-            : `Seek to ${timestamp(finding.time_seconds)}`;
-          seekBtn.addEventListener("click", () => seekPlayers(finding.time_seconds, finding.id));
+          const refreshSeekLabel = () => {
+            const parsedCand = parseOptionalTime(st.candidate_time_input);
+            const targetCand = parsedCand.ok && parsedCand.value !== null ? parsedCand.value : candTime;
+            if (reviewCase.stage === "comparison") {
+              if (baseTime !== null && targetCand !== null && Math.abs(targetCand - baseTime) > 1e-6) {
+                seekBtn.textContent = `Seek (${timestamp(baseTime)} / ${timestamp(targetCand)})`;
+              } else {
+                seekBtn.textContent = `Seek both to ${timestamp(baseTime ?? targetCand)}`;
+              }
+            } else {
+              seekBtn.textContent = `Seek to ${timestamp(baseTime ?? targetCand)}`;
+            }
+          };
+          refreshSeekLabel();
+          seekBtn.addEventListener("click", () => {
+            const parsedCand = parseOptionalTime(st.candidate_time_input);
+            const targetCand = parsedCand.ok && parsedCand.value !== null ? parsedCand.value : candTime;
+            seekPlayers(baseTime, finding.id, targetCand);
+          });
           actions.append(seekBtn);
 
-          for (const role of reviewCase.stage === "comparison" ? ["baseline", "candidate"] : ["baseline"]) {
-            const still = closestStill(reviewCase.videos[role]?.stills, finding.time_seconds);
-            const url = still ? localMediaURL(still.url) : null;
+          const baseStill = closestStill(reviewCase.videos.baseline?.stills, baseTime);
+          if (baseStill) {
+            const url = localMediaURL(baseStill.url);
             if (url) {
               const link = document.createElement("a");
               link.href = url;
               link.target = "_blank";
               link.rel = "noopener";
-              link.textContent = `${role === "baseline" ? "Original" : "Revised"} still (${still.label})`;
+              link.textContent = `Original still (${baseStill.label})`;
               actions.append(link);
             }
           }
+          if (reviewCase.stage === "comparison") {
+            const candStill = closestStill(reviewCase.videos.candidate?.stills, candTime);
+            if (candStill) {
+              const url = localMediaURL(candStill.url);
+              if (url) {
+                const link = document.createElement("a");
+                link.href = url;
+                link.target = "_blank";
+                link.rel = "noopener";
+                link.textContent = `Revised still (${candStill.label})`;
+                actions.append(link);
+              }
+            }
+          }
+          st._refreshSeekLabel = refreshSeekLabel;
         }
 
         const addrWrap = document.createElement("span");
@@ -1105,6 +1202,68 @@
         editBox.className = "finding-editor";
         editBox.hidden = st.resolved;
 
+        const posGrid = document.createElement("div");
+        posGrid.className = "editor-grid";
+        const timeField = document.createElement("div");
+        timeField.className = "field";
+        const timeLabel = document.createElement("label");
+        timeLabel.htmlFor = `cand-time-${finding.id}`;
+        timeLabel.textContent = reviewCase.stage === "comparison"
+          ? `Candidate time (s) for ${finding.id}`
+          : `Time (s) for ${finding.id}`;
+        const timeInput = document.createElement("input");
+        timeInput.type = "text";
+        timeInput.inputMode = "decimal";
+        timeInput.id = `cand-time-${finding.id}`;
+        timeInput.value = st.candidate_time_input;
+        timeInput.addEventListener("input", () => {
+          st.candidate_time_input = timeInput.value;
+          st._refreshSeekLabel?.();
+        });
+        timeField.append(timeLabel, timeInput);
+
+        const secField = document.createElement("div");
+        secField.className = "field";
+        const secLabel = document.createElement("label");
+        secLabel.htmlFor = `cand-sec-${finding.id}`;
+        secLabel.textContent = reviewCase.stage === "comparison"
+          ? `Candidate section for ${finding.id}`
+          : `Section for ${finding.id}`;
+        const secInput = document.createElement("input");
+        secInput.type = "text";
+        secInput.id = `cand-sec-${finding.id}`;
+        secInput.setAttribute("list", "segment-options");
+        secInput.value = st.candidate_section;
+        secInput.addEventListener("input", () => { st.candidate_section = secInput.value; });
+        secField.append(secLabel, secInput);
+
+        const captureWrap = document.createElement("div");
+        captureWrap.className = "field";
+        const captureLabel = document.createElement("label");
+        captureLabel.textContent = "Sync from player";
+        const captureBtn = document.createElement("button");
+        captureBtn.type = "button";
+        captureBtn.className = "secondary";
+        captureBtn.textContent = reviewCase.stage === "comparison"
+          ? "Use current candidate time"
+          : "Use current video time";
+        captureBtn.addEventListener("click", () => {
+          const targetRole = reviewCase.target_role;
+          const video = byId(`${targetRole}-video`);
+          video.pause();
+          const t = Number.isFinite(video.currentTime) ? Number(video.currentTime.toFixed(2)) : 0;
+          timeInput.value = String(t);
+          st.candidate_time_input = timeInput.value;
+          const seg = segmentAt(reviewCase.videos[targetRole]?.segments || [], t);
+          if (seg) {
+            secInput.value = seg;
+            st.candidate_section = seg;
+          }
+          st._refreshSeekLabel?.();
+        });
+        captureWrap.append(captureLabel, captureBtn);
+        posGrid.append(timeField, secField, captureWrap);
+
         const obsField = document.createElement("div");
         obsField.className = "field";
         const obsLabel = document.createElement("label");
@@ -1126,7 +1285,7 @@
         qInput.value = st.acceptance_question;
         qInput.addEventListener("input", () => { st.acceptance_question = qInput.value; });
         qField.append(qLabel, qInput);
-        editBox.append(obsField, qField);
+        editBox.append(posGrid, obsField, qField);
 
         for (const [value, text] of [["resolved", "Mark resolved"], ["unresolved", "Keep unresolved"]]) {
           const opt = document.createElement("label");
@@ -1149,7 +1308,10 @@
         }
         group.append(legend, row);
 
-        card.append(head, obs, q, actions, group, editBox);
+        const parts = [head, obs, q];
+        if (mappingHint) parts.push(mappingHint);
+        parts.push(actions, group, editBox);
+        card.append(...parts);
         list.append(card);
       }
     }
@@ -1341,6 +1503,16 @@
       }
       byId("scope-error").dataset.visible = "false";
 
+      for (const entry of priorState.values()) {
+        if (!entry.resolved) {
+          const parsedTime = parseOptionalTime(entry.candidate_time_input);
+          if (!parsedTime.ok) {
+            saveStatus(`Finding ${entry.finding.id} candidate time ${parsedTime.error}.`, true);
+            byId(`cand-time-${entry.finding.id}`)?.focus();
+            return;
+          }
+        }
+      }
       const findings = collectSubmissionFindings();
       for (const item of findings) {
         if (!item.observed || !item.acceptance_question) {

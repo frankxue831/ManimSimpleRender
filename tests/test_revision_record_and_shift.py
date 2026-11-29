@@ -7,10 +7,11 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
-from scene_production import digest, revision
+from scene_production import digest, load_timeline, revision
 from scene_production.frame_clock import frame_coordinate
 
 
@@ -309,6 +310,139 @@ class RevisionRecordAndShiftTests(unittest.TestCase):
             )
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out.getvalue())["retained_apply_record"], str(rec_file))
+
+    def test_concurrent_timeline_shifts_serialize_and_keep_winning_shift_restorable(self):
+        before_source_sha = digest(self.source)
+        before_tl_sha = digest(self.timeline)
+        rec_path = self.root / "concurrent-applied.json"
+        revision.apply(self.plan, self.edits, record_path=rec_path)
+
+        # Case 1: Concurrent valid shift (+30 frames) and invalid shift (-150 frames -> negative
+        # duration) race on the same apply record. Serialization ensures the failed shift never
+        # corrupts applied.json and the winning shift stays restorable via restore --record.
+        barrier = threading.Barrier(2)
+        outcomes = {}
+
+        def _run_shift(name, delta):
+            barrier.wait()
+            try:
+                outcomes[name] = (
+                    "ok",
+                    revision.timeline_shift(
+                        self.timeline, "middle", delta, 30, record_path=rec_path
+                    ),
+                )
+            except Exception as exc:
+                outcomes[name] = ("err", exc)
+
+        t1 = threading.Thread(target=_run_shift, args=("winner", 30))
+        t2 = threading.Thread(target=_run_shift, args=("loser", -150))
+        t1.start()
+        t2.start()
+        t1.join(timeout=15)
+        t2.join(timeout=15)
+
+        self.assertEqual(outcomes["winner"][0], "ok")
+        self.assertEqual(outcomes["loser"][0], "err")
+        self.assertIsInstance(outcomes["loser"][1], ValueError)
+        winning_tl_sha = digest(self.timeline)
+        rec = json.loads(rec_path.read_text(encoding="utf-8"))
+        self.assertEqual(rec["timeline"]["expected_current_sha256"], winning_tl_sha)
+
+        # Case 2: Two valid concurrent shifts serialize cleanly without overwriting each other.
+        barrier2 = threading.Barrier(2)
+        outcomes2 = {}
+
+        def _run_valid(name, delta):
+            barrier2.wait()
+            outcomes2[name] = revision.timeline_shift(
+                self.timeline, "middle", delta, 30, record_path=rec_path
+            )
+
+        t3 = threading.Thread(target=_run_valid, args=("a", 30))
+        t4 = threading.Thread(target=_run_valid, args=("b", 15))
+        t3.start()
+        t4.start()
+        t3.join(timeout=15)
+        t4.join(timeout=15)
+        segs = json.loads(self.timeline.read_text(encoding="utf-8"))["segments"]
+        # 5.0 + 1.0 (winner) + 1.0 (a) + 0.5 (b) = 7.5
+        self.assertEqual(segs[1]["end"], 7.5)
+
+        # Case 3: If an external non-record writer mutates timeline.json between write-ahead
+        # record update and timeline replacement, applied.json rolls back cleanly so prior
+        # winning shift stays tracked instead of clobbered with the failed shift's hash.
+        committed_tl_bytes = self.timeline.read_bytes()
+        committed_tl_sha = digest(self.timeline)
+        real_replace_json = revision._replace_json
+        injected = {"done": False}
+
+        def _race_after_record_update(path, data, *, mode=None):
+            res = real_replace_json(path, data, mode=mode)
+            if not injected["done"] and Path(path).resolve() == rec_path.resolve():
+                injected["done"] = True
+                self.timeline.write_bytes(committed_tl_bytes + b"\n")
+            return res
+
+        with patch.object(revision, "_replace_json", side_effect=_race_after_record_update):
+            with self.assertRaisesRegex(ValueError, "timeline changed before replacement"):
+                revision.timeline_shift(self.timeline, "middle", 15, 30, record_path=rec_path)
+
+        rec_after_abort = json.loads(rec_path.read_text(encoding="utf-8"))
+        self.assertEqual(rec_after_abort["timeline"]["expected_current_sha256"], committed_tl_sha)
+        # Put timeline back to committed_tl_bytes (undoing external noise) -> restore succeeds
+        self.timeline.write_bytes(committed_tl_bytes)
+        restored = revision.restore(self.snapshot, record_path=rec_path)
+        self.assertEqual(restored["source_sha256"], before_source_sha)
+        self.assertEqual(restored["timeline_sha256"], before_tl_sha)
+
+    def test_stale_record_from_restored_edit_cannot_shift_active_edit_timeline(self):
+        rec_a = self.root / "applied-a.json"
+        rec_b = self.root / "applied-b.json"
+
+        # Apply edit A, then restore back to baseline (retaining rec_a)
+        revision.apply(self.plan, {"middle": "        b = 111\n"}, record_path=rec_a)
+        revision.restore(self.snapshot, record_path=rec_a)
+
+        # Apply edit B (different source body) with rec_b
+        revision.apply(self.plan, {"middle": "        b = 222\n"}, record_path=rec_b)
+        tl_before = self.timeline.read_bytes()
+        rec_a_before = rec_a.read_bytes()
+        rec_b_before = rec_b.read_bytes()
+
+        # Stale rec_a must be rejected because current source matches edit B, not edit A
+        with self.assertRaisesRegex(ValueError, "stale or inactive"):
+            revision.timeline_shift(self.timeline, "middle", 30, 30, record_path=rec_a)
+        self.assertEqual(self.timeline.read_bytes(), tl_before)
+        self.assertEqual(rec_a.read_bytes(), rec_a_before)
+        self.assertEqual(rec_b.read_bytes(), rec_b_before)
+
+        # Active rec_b succeeds and restores cleanly
+        shifted = revision.timeline_shift(self.timeline, "middle", 30, 30, record_path=rec_b)
+        self.assertEqual(shifted["segments"][1]["end"], 6)
+        restored = revision.restore(self.snapshot, record_path=rec_b)
+        self.assertEqual(restored["timeline_sha256"], digest(self.timeline))
+
+    def test_timeline_shift_preserves_non_terminating_shared_target_start_boundary(self):
+        # 0.04166666666666667 is 1/24 rounded to 17 digits (1 ULP away from float(Fraction(1, 24))).
+        shared = 0.04166666666666667
+        _write_json(
+            self.timeline,
+            {
+                "version": 1,
+                "segments": [
+                    {"label": "intro", "start": 0, "end": shared},
+                    {"label": "middle", "start": shared, "end": 1},
+                    {"label": "tail", "start": 1, "end": 2},
+                ],
+            },
+        )
+        shifted = revision.timeline_shift(self.timeline, "middle", 1, 24)
+        segs = shifted["segments"]
+        self.assertEqual(segs[0]["end"], shared)
+        self.assertEqual(segs[1]["start"], shared)
+        reloaded = load_timeline(self.timeline.read_bytes())
+        self.assertEqual(reloaded["segments"][0]["end"], reloaded["segments"][1]["start"])
 
 
 if __name__ == "__main__":

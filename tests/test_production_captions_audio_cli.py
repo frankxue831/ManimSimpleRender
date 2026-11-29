@@ -78,6 +78,32 @@ class CaptionsCLITests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn("captions failed: bad manifest", err.getvalue())
 
+    def test_non_ascii_cue_text_emits_ascii_safe_json_under_cp1252_stdout(self):
+        cjk_payload = {
+            "status": "success",
+            "cues": [{"id": "c1", "text": "你好世界 — 字幕测试"}],
+            "manifest_path": "/tmp/captions-cjk/manifest.json",
+        }
+        raw = io.BytesIO()
+        cp1252_out = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+        with patch.object(captions, "bind", return_value=cjk_payload):
+            with redirect_stdout(cp1252_out):
+                code = captions.main(
+                    [
+                        "bind",
+                        "--from-run",
+                        "/abs/run/result.json",
+                        "--events",
+                        "/abs/events.json",
+                        "--output-dir",
+                        "/abs/out",
+                    ]
+                )
+        cp1252_out.flush()
+        self.assertEqual(code, 0)
+        text = raw.getvalue().decode("ascii")
+        self.assertEqual(json.loads(text)["cues"][0]["text"], "你好世界 — 字幕测试")
+
 
 class AudioCLITests(unittest.TestCase):
     def setUp(self):
@@ -191,6 +217,34 @@ class AudioCLITests(unittest.TestCase):
                 )
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn("cues mapping JSON", err.getvalue())
+
+    def test_audio_cli_non_ascii_output_emits_ascii_safe_json_under_cp1252_stdout(self):
+        cues_file = self.root / "cues-cjk.json"
+        cues_file.write_text(json.dumps({"c1": "/abs/c1.wav"}), encoding="utf-8")
+        cjk_payload = {
+            "status": "checked_requires_listening",
+            "cues": [{"id": "c1", "text": "你好世界 — 配音"}],
+            "manifest_path": "/abs/audio/manifest.json",
+        }
+        raw = io.BytesIO()
+        cp1252_out = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+        with patch.object(audio, "bind_audio", return_value=cjk_payload):
+            with redirect_stdout(cp1252_out):
+                code = audio.main(
+                    [
+                        "bind",
+                        "--captions",
+                        "/abs/captions/manifest.json",
+                        "--cues",
+                        str(cues_file),
+                        "--output-dir",
+                        "/abs/audio-out",
+                    ]
+                )
+        cp1252_out.flush()
+        self.assertEqual(code, 0)
+        text = raw.getvalue().decode("ascii")
+        self.assertEqual(json.loads(text)["cues"][0]["text"], "你好世界 — 配音")
 
 
 if __name__ == "__main__":

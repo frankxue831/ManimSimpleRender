@@ -34,24 +34,32 @@ def choose_edge_endpoints(start_anchors, end_anchors, *, min_gap=0.15):
     """
     sc = [float(v) for v in start_anchors["center"]]
     ec = [float(v) for v in end_anchors["center"]]
-    direction = [e - s for s, e in zip(sc, ec)]
-    distance = math.sqrt(sum(v * v for v in direction))
+    dx = ec[0] - sc[0]
+    dy = ec[1] - sc[1]
+    distance = math.hypot(dx, dy)
     if distance > 0.001:
-        if abs(direction[0]) >= abs(direction[1]):
-            if direction[0] > 0:
-                a, b = start_anchors["right"], end_anchors["left"]
+        candidates = []
+        if abs(dx) > 0.001:
+            if dx > 0:
+                h_pair = (start_anchors["right"], end_anchors["left"])
+                h_clearance = float(h_pair[1][0]) - float(h_pair[0][0])
             else:
-                a, b = start_anchors["left"], end_anchors["right"]
-        elif direction[1] > 0:
-            a, b = start_anchors["top"], end_anchors["bottom"]
-        else:
-            a, b = start_anchors["bottom"], end_anchors["top"]
-        unit = [v / distance for v in direction]
-        gap = sum((float(bv) - float(av)) * uv for av, bv, uv in zip(a, b, unit))
-    else:
-        gap = 0.0
-    if gap > min_gap:
-        return "straight", a, b
+                h_pair = (start_anchors["left"], end_anchors["right"])
+                h_clearance = float(h_pair[0][0]) - float(h_pair[1][0])
+            candidates.append(("horizontal", h_clearance, h_pair[0], h_pair[1]))
+        if abs(dy) > 0.001:
+            if dy > 0:
+                v_pair = (start_anchors["top"], end_anchors["bottom"])
+                v_clearance = float(v_pair[1][1]) - float(v_pair[0][1])
+            else:
+                v_pair = (start_anchors["bottom"], end_anchors["top"])
+                v_clearance = float(v_pair[0][1]) - float(v_pair[1][1])
+            candidates.append(("vertical", v_clearance, v_pair[0], v_pair[1]))
+        if abs(dy) > abs(dx):
+            candidates.reverse()
+        for _, clearance, a, b in candidates:
+            if clearance > min_gap:
+                return "straight", a, b
     a = start_anchors["right"]
     b = end_anchors["top"]
     if sum((float(bv) - float(av)) ** 2 for av, bv in zip(a, b)) < 0.01:

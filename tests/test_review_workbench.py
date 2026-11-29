@@ -1,12 +1,16 @@
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
 from pathlib import Path
+import re
+import shutil
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from scene_production import editorial
+from scene_production import editorial, review_workbench
 from scene_production.review_workbench import (
     load_case,
     load_from_run,
@@ -508,6 +512,289 @@ class Stage2ComparisonWorkbenchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "claimed_addressed"):
             load_case(bad_claimed_path, self.reviews)
 
+    def test_replaced_baseline_video_blocks_comparison_save(self):
+        finding = {
+            "id": "F1",
+            "time_seconds": 2.0,
+            "section": "intro",
+            "observed": "Obs",
+            "acceptance_question": "Ok?",
+        }
+        case_path, _, cand_video = self._build_comparison_case([finding], ["F1"])
+        case = load_case(case_path, self.reviews)
+        baseline_video = self.root / "baseline" / "video.mp4"
+        baseline_video.write_bytes(b"tampered-baseline-video")
+        with self.assertRaisesRegex(ValueError, "baseline video changed"):
+            case.save(
+                {
+                    "reviewer": "Reviewer",
+                    "scope": "Comparison pass",
+                    "decision": "approved",
+                    "sha256": _digest(cand_video),
+                    "addressed": ["F1"],
+                    "findings": [],
+                }
+            )
+        self.assertEqual(list(self.reviews.iterdir()), [])
+
+    def test_comparison_maps_shifted_finding_positions_and_preserves_unlabeled_sections(self):
+        _, base_receipt, base_video = _make_run(
+            self.root / "shift-base",
+            scene_name="ShiftScene",
+            video_bytes=b"shift-baseline",
+            segments=[
+                {"label": "intro", "start": 0, "end": 5},
+                {"label": "closing", "start": 5, "end": 10},
+            ],
+            frames=[(2.0, b"b-2"), (7.0, b"b-7")],
+        )
+        _, cand_receipt, cand_video = _make_run(
+            self.root / "shift-cand",
+            scene_name="ShiftScene",
+            video_bytes=b"shift-candidate",
+            segments=[
+                {"label": "intro", "start": 0, "end": 9},
+                {"label": "closing", "start": 9, "end": 14},
+            ],
+            frames=[(2.0, b"c-2"), (7.0, b"c-7"), (11.0, b"c-11")],
+        )
+        base_review = self.root / "shift-review.json"
+        editorial.record_review(
+            base_video,
+            {
+                "reviewer": "Initial",
+                "scope": "Full pass",
+                "decision": "changes_requested",
+                "findings": [
+                    {
+                        "id": "F1",
+                        "time_seconds": 7.0,
+                        "section": "closing",
+                        "observed": "Closing spacing",
+                        "acceptance_question": "Clear?",
+                    },
+                    {
+                        "id": "F2",
+                        "time_seconds": 2.0,
+                        "observed": "Intro title clip without explicit section",
+                        "acceptance_question": "Fits?",
+                    },
+                ],
+                "evidence": [],
+            },
+            base_review,
+        )
+        audit = _write_json(
+            self.root / "shift-audit.json",
+            {
+                "status": "unchanged_non_target",
+                "targets": ["intro"],
+                "sections": [],
+                "baseline": {
+                    "video_sha256": _digest(base_video),
+                    "receipt_sha256": _digest(base_receipt),
+                },
+                "candidate": {
+                    "video_sha256": _digest(cand_video),
+                    "receipt_sha256": _digest(cand_receipt),
+                },
+            },
+        )
+        case_doc = {
+            "schema_version": 1,
+            "stage": "comparison",
+            "title": "ShiftScene",
+            "target_role": "candidate",
+            "media_kind": "silent_scene",
+            "baseline": {
+                "video": {"path": str(base_video), "sha256": _digest(base_video)},
+                "receipt": {"path": str(base_receipt), "sha256": _digest(base_receipt)},
+                "frame_evidence": None,
+                "review": {"path": str(base_review), "sha256": _digest(base_review)},
+            },
+            "candidate": {
+                "video": {"path": str(cand_video), "sha256": _digest(cand_video)},
+                "receipt": {"path": str(cand_receipt), "sha256": _digest(cand_receipt)},
+                "frame_evidence": None,
+                "review": None,
+            },
+            "previous_review": None,
+            "audit": {"path": str(audit), "sha256": _digest(audit)},
+            "claimed_addressed": ["F2"],
+        }
+        case_path = _write_json(self.root / "shift-case.json", case_doc)
+        case = load_case(case_path, self.reviews)
+        f1, f2 = case.payload["findings"]
+        # F1 in closing shifted +4s from 7.0 -> 11.0
+        self.assertEqual(f1["time_seconds"], 7.0)
+        self.assertEqual(f1["baseline_time_seconds"], 7.0)
+        self.assertEqual(f1["candidate_time_seconds"], 11)
+        self.assertEqual(f1["position_mapping"], "timeline_shifted")
+        # Baseline still matched at 7s (still-001); candidate still at 11s (still-002)
+        self.assertEqual(
+            case.payload["videos"]["baseline"]["frame_url"], "/media/baseline/still-001.png"
+        )
+        self.assertEqual(
+            case.payload["videos"]["candidate"]["frame_url"], "/media/candidate/still-002.png"
+        )
+        # F2 lacked section: original section stays unset (not filled from audit target)
+        self.assertNotIn("section", f2)
+        self.assertEqual(f2["baseline_section"], "intro")
+        self.assertEqual(f2["candidate_section"], "intro")
+        self.assertEqual(f2["position_mapping"], "target_section_duration_changed")
+
+    def test_claimed_addressed_stays_unresolved_until_explicit_reviewer_action(self):
+        html = (
+            Path(review_workbench.__file__).resolve().parent / "review_workbench.html"
+        ).read_text(encoding="utf-8")
+        self.assertIn("resolved: false,", html)
+        self.assertNotIn("resolved: claimed", html)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+        match = re.search(r"<script>\s*(.*?)\s*</script>", html, re.S)
+        self.assertIsNotNone(match)
+        script = match.group(1).replace("loadCase();", "")
+        harness = f"""
+const elements = new Map();
+function makeEl(tag, id) {{
+  const listeners = {{}};
+  const children = [];
+  const el = {{
+    tagName: tag.toUpperCase(),
+    id: id || "",
+    className: "",
+    textContent: "",
+    value: "",
+    type: "",
+    name: "",
+    checked: false,
+    hidden: false,
+    disabled: false,
+    dataset: {{}},
+    children,
+    classList: {{ add() {{}}, remove() {{}} }},
+    setAttribute() {{}},
+    removeAttribute() {{}},
+    focus() {{}},
+    pause() {{}},
+    currentTime: 0,
+    append(...items) {{
+      for (const item of items) {{
+        children.push(item);
+        if (item && item.id) elements.set(item.id, item);
+      }}
+    }},
+    replaceChildren(...items) {{
+      children.length = 0;
+      this.append(...items);
+    }},
+    addEventListener(evt, fn) {{
+      (listeners[evt] ||= []).push(fn);
+    }},
+    dispatch(evt) {{
+      for (const fn of (listeners[evt] || [])) fn({{ target: el, preventDefault() {{}} }});
+    }},
+  }};
+  if (id) elements.set(id, el);
+  return el;
+}}
+const decisionRadios = [
+  Object.assign(makeEl("input"), {{
+    type: "radio", name: "decision", value: "approved", checked: true,
+  }}),
+  Object.assign(makeEl("input"), {{
+    type: "radio", name: "decision", value: "changes_requested", checked: false,
+  }}),
+];
+global.document = {{
+  title: "",
+  body: makeEl("body"),
+  addEventListener() {{}},
+  getElementById(id) {{ return elements.get(id) || makeEl("div", id); }},
+  createElement(tag) {{ return makeEl(tag); }},
+  querySelector(sel) {{
+    if (sel === 'input[name="decision"]:checked') {{
+      return decisionRadios.find(r => r.checked) || null;
+    }}
+    return null;
+  }},
+  querySelectorAll(sel) {{
+    if (sel === 'input[name="decision"]') return decisionRadios;
+    return [];
+  }},
+}};
+global.window = {{ location: {{ origin: "http://127.0.0.1:8765" }} }};
+global.CSS = {{ supports: () => false }};
+{script}
+reviewCase = {{
+  stage: "comparison",
+  target_role: "candidate",
+  claimed_addressed: ["F1"],
+  findings: [{{
+    id: "F1",
+    observed: "Card touches subtitle",
+    acceptance_question: "Is card clear?",
+    time_seconds: 7,
+    baseline_time_seconds: 7,
+    candidate_time_seconds: 11,
+    baseline_section: "closing",
+    candidate_section: "closing",
+    position_mapping: "timeline_shifted",
+  }}],
+  videos: {{
+    baseline: {{ stills: [], segments: [] }},
+    candidate: {{ stills: [], segments: [] }},
+  }},
+}};
+renderPriorFindings();
+const initial = collectSubmissionFindings();
+const mismatchBefore = decisionMismatchMessage("approved", initial.length);
+// Find the "resolved" radio inside the rendered DOM tree and explicitly trigger it
+function findRadio(node, val) {{
+  if (node.tagName === "INPUT" && node.type === "radio" && node.value === val) return node;
+  for (const child of (node.children || [])) {{
+    const found = findRadio(child, val);
+    if (found) return found;
+  }}
+  return null;
+}}
+const list = document.getElementById("prior-findings-list");
+const unresolvedRadio = findRadio(list, "unresolved");
+const resolvedRadio = findRadio(list, "resolved");
+const initialChecked = {{ unresolved: unresolvedRadio.checked, resolved: resolvedRadio.checked }};
+resolvedRadio.checked = true;
+unresolvedRadio.checked = false;
+resolvedRadio.dispatch("change");
+const afterResolve = collectSubmissionFindings();
+const mismatchAfter = decisionMismatchMessage("approved", afterResolve.length);
+console.log(JSON.stringify({{
+  initialIds: initial.map(f => f.id),
+  initialCandTime: initial[0]?.time_seconds,
+  initialChecked,
+  mismatchBefore,
+  afterResolveIds: afterResolve.map(f => f.id),
+  mismatchAfter,
+}}));
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["initialIds"], ["F1"])
+        self.assertEqual(out["initialCandTime"], 11)
+        self.assertEqual(out["initialChecked"], {"unresolved": True, "resolved": False})
+        self.assertIn(
+            "Approved assessments cannot contain unresolved findings", out["mismatchBefore"]
+        )
+        self.assertEqual(out["afterResolveIds"], [])
+        self.assertEqual(out["mismatchAfter"], "")
+
 
 class LegacyPilotReviewWorkbenchTests(unittest.TestCase):
     def setUp(self):
@@ -559,7 +846,9 @@ class LegacyPilotReviewWorkbenchTests(unittest.TestCase):
         case = load_case(self.root, self.output)
         self.assertFalse(case.payload["silence_verified"])
         self.assertIn("legacy minimal receipt", case.payload["silence_notice"])
-        self.assertEqual(case.payload["findings"][0]["section"], "closing")
+        self.assertNotIn("section", case.payload["findings"][0])
+        self.assertEqual(case.payload["findings"][0]["baseline_time_seconds"], 27)
+        self.assertEqual(case.payload["findings"][0]["position_mapping"], "unmapped_original_time")
         saved = case.save(
             {
                 "reviewer": "Second reviewer",
@@ -573,6 +862,64 @@ class LegacyPilotReviewWorkbenchTests(unittest.TestCase):
         self.assertTrue(result["assessment_current"])
         self.assertEqual(result["decision"], "approved")
         self.assertEqual(result["previous"]["addressed_findings"], ["F1"])
+
+    def test_legacy_write_case_rejects_minimal_and_roundtrips_full_archive(self):
+        # Minimal archive lacks probe/run_dir -> strict export must fail without creating a file
+        minimal_case = load_case(self.root, self.output)
+        bad_out = self.root / "minimal-case.json"
+        with self.assertRaisesRegex(ValueError, "strict review-case"):
+            write_case_file(bad_out, minimal_case.export_document, review_dir=self.output)
+        self.assertFalse(bad_out.exists())
+
+        # Full legacy archive (separate delivery.mp4 copy + canonical run/result.json with probe)
+        full_root = self.root / "full-legacy"
+        full_root.mkdir()
+        audit = {"status": "unchanged_non_target", "targets": ["closing"], "sections": []}
+        for role, content in (("baseline", b"full-base"), ("candidate", b"full-cand")):
+            role_dir = full_root / role
+            run_dir, receipt, run_video = _make_run(
+                role_dir / "run", scene_name="LegacyFull", video_bytes=content
+            )
+            delivered = role_dir / "delivery.mp4"
+            delivered.write_bytes(content)
+            sha = _digest(delivered)
+            rec_sha = _digest(receipt)
+            _write_json(
+                role_dir / "completion.json",
+                {
+                    "exit": 0,
+                    "status": "succeeded",
+                    "terminal": {
+                        "artifacts": {"receipt": {"path": str(receipt), "sha256": rec_sha}}
+                    },
+                },
+            )
+            _write_json(role_dir / "delivery.json", {"video": str(delivered), "sha256": sha})
+            audit[role] = {"video_sha256": sha, "receipt_sha256": rec_sha}
+        prior = full_root / "review/editorial-v1.json"
+        prior.parent.mkdir()
+        editorial.record_review(
+            full_root / "baseline/delivery.mp4",
+            {
+                "reviewer": "Initial",
+                "scope": "Full",
+                "decision": "changes_requested",
+                "findings": [self.finding],
+                "evidence": [],
+            },
+            prior,
+        )
+        audit_path = full_root / "verification/candidate-layered-audit.json"
+        audit_path.parent.mkdir()
+        _write_json(audit_path, audit)
+
+        full_case = load_case(full_root, self.output)
+        exported = write_case_file(
+            full_root / "review-case.json", full_case.export_document, review_dir=self.output
+        )
+        reloaded = load_review_case(exported, self.output)
+        self.assertEqual(reloaded.payload["stage"], "comparison")
+        self.assertTrue(reloaded.payload["silence_verified"])
 
     def test_legacy_archive_with_audio_probe_is_still_rejected(self):
         cand_receipt = self.root / "candidate/result.json"
@@ -651,6 +998,50 @@ class ReviewWorkbenchCLITests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ctx:
                     workbench_main(argv)
                 self.assertEqual(ctx.exception.code, 2)
+
+    def test_cli_creates_reviews_dir_before_write_case(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            _, receipt, _ = _make_run(root / "run-cli", scene_name="CliScene")
+            new_reviews = root / "new-reviews"
+            case_out = new_reviews / "review-case.json"
+            self.assertFalse(new_reviews.exists())
+
+            class _FakeServer:
+                server_port = 12345
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def serve_forever(self):
+                    raise KeyboardInterrupt
+
+            out = io.StringIO()
+            with (
+                patch(
+                    "scene_production.review_workbench_http.make_server", return_value=_FakeServer()
+                ),
+                redirect_stdout(out),
+            ):
+                code = workbench_main(
+                    [
+                        "--from-run",
+                        str(receipt),
+                        "--reviews-dir",
+                        str(new_reviews),
+                        "--write-case",
+                        str(case_out),
+                        "--port",
+                        "0",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertTrue(case_out.is_file())
+            reloaded = load_review_case(case_out, new_reviews)
+            self.assertEqual(reloaded.payload["title"], "CliScene")
 
 
 if __name__ == "__main__":

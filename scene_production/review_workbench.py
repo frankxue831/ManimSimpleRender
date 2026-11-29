@@ -533,6 +533,71 @@ def _normalize_addressed(raw_addressed, previous_ids, default_addressed):
     return list(raw_addressed)
 
 
+def _segment_for_time(segments, time_seconds):
+    if not segments or type(time_seconds) not in (int, float) or not math.isfinite(time_seconds):
+        return None
+    for seg in segments:
+        if seg["start"] <= time_seconds < seg["end"]:
+            return seg
+    last = segments[-1]
+    if abs(time_seconds - last["end"]) <= 1e-6:
+        return last
+    return None
+
+
+def _annotate_finding_positions(finding, baseline_segments, candidate_segments, *, is_comparison):
+    """Preserve original finding position and compute mapped candidate position separately."""
+    item = dict(finding)
+    orig_time = item.get("time_seconds")
+    orig_section = item.get("section")
+    base_seg = _segment_for_time(baseline_segments, orig_time)
+    item["baseline_time_seconds"] = orig_time
+    item["baseline_section"] = (
+        orig_section
+        if orig_section is not None
+        else (base_seg["label"] if base_seg is not None else None)
+    )
+    if not is_comparison:
+        item["candidate_time_seconds"] = orig_time
+        item["candidate_section"] = orig_section
+        item["position_mapping"] = "none" if orig_time is None else "unchanged"
+        return item
+
+    if orig_time is None:
+        item["candidate_time_seconds"] = None
+        item["candidate_section"] = orig_section
+        item["position_mapping"] = "none"
+        return item
+
+    same_order = (
+        bool(baseline_segments)
+        and bool(candidate_segments)
+        and [s["label"] for s in baseline_segments] == [s["label"] for s in candidate_segments]
+    )
+    if same_order and base_seg is not None:
+        seg_index = [s["label"] for s in baseline_segments].index(base_seg["label"])
+        cand_seg = candidate_segments[seg_index]
+        offset = orig_time - base_seg["start"]
+        base_dur = base_seg["end"] - base_seg["start"]
+        cand_dur = cand_seg["end"] - cand_seg["start"]
+        mapped = round(min(max(cand_seg["start"] + offset, cand_seg["start"]), cand_seg["end"]), 6)
+        if mapped == int(mapped):
+            mapped = int(mapped)
+        if abs(base_dur - cand_dur) <= 1e-6:
+            mapping = "unchanged" if abs(mapped - orig_time) <= 1e-6 else "timeline_shifted"
+        else:
+            mapping = "target_section_duration_changed"
+        item["candidate_time_seconds"] = mapped
+        item["candidate_section"] = orig_section if orig_section is not None else cand_seg["label"]
+        item["position_mapping"] = mapping
+        return item
+
+    item["candidate_time_seconds"] = orig_time
+    item["candidate_section"] = orig_section
+    item["position_mapping"] = "unmapped_original_time"
+    return item
+
+
 class ReviewCase:
     """Loaded, hash-verified silent Scene review case for draft or comparison."""
 
@@ -543,23 +608,27 @@ class ReviewCase:
         assets,
         target_video_path,
         target_sha256,
+        verified_videos,
         review_dir,
         previous,
         previous_finding_ids,
         claimed_addressed,
         evidence,
         case_document,
+        export_document=None,
     ):
         self.payload = payload
         self.assets = assets
         self.target_video_path = Path(target_video_path)
         self.target_sha256 = target_sha256
+        self.verified_videos = list(verified_videos)
         self.review_dir = Path(review_dir)
         self.previous = previous
         self.previous_finding_ids = previous_finding_ids
         self.claimed_addressed = list(claimed_addressed)
         self.evidence = list(evidence)
         self.case_document = case_document
+        self.export_document = export_document if export_document is not None else case_document
         self._lock = threading.Lock()
 
     def snapshot_payload(self):
@@ -593,13 +662,17 @@ class ReviewCase:
             "findings": findings,
             "evidence": [item["path"] for item in self.evidence],
         }
-        for entry in self.evidence:
-            if editorial.digest(entry["path"]) != entry["sha256"]:
-                raise ValueError(
-                    "review evidence changed; restart the workbench with verified inputs"
-                )
-
         with self._lock:
+            for role_name, video_entry in self.verified_videos:
+                if editorial.digest(video_entry["path"]) != video_entry["sha256"]:
+                    raise ValueError(
+                        f"{role_name} video changed; restart the workbench with verified inputs"
+                    )
+            for entry in self.evidence:
+                if editorial.digest(entry["path"]) != entry["sha256"]:
+                    raise ValueError(
+                        "review evidence changed; restart the workbench with verified inputs"
+                    )
             self.review_dir.mkdir(parents=True, exist_ok=True)
             index = _next_review_index(self.review_dir)
             result = None
@@ -752,20 +825,25 @@ def _build_case(document, review_dir, *, strict_probe, require_run_dir, root=Non
     previous = None
     previous_findings = []
     previous_summary = None
+    candidate_segments = candidate["segments"] if candidate is not None else []
     if stage == "comparison":
         previous = baseline["review_entry"]
-        previous_findings = [dict(f) for f in baseline["review_comparison"]["findings"]]
-        if audit_summary and len(audit_summary["targets"]) == 1:
-            sole_target = audit_summary["targets"][0]
-            for item in previous_findings:
-                item.setdefault("section", sole_target)
+        previous_findings = [
+            _annotate_finding_positions(
+                f, baseline["segments"], candidate_segments, is_comparison=True
+            )
+            for f in baseline["review_comparison"]["findings"]
+        ]
     elif document["previous_review"] is not None:
         prev_spec = _valid_entry_spec(document["previous_review"], "previous_review")
         prev_resolved = _resolve_regular(prev_spec["path"], root=root, label="previous_review")
         prev_entry = identity(prev_resolved, JSON_LIMIT, Budget(10), expected=prev_spec["sha256"])
         prev_comp = editorial.compare(prev_resolved, baseline["video_entry"]["path"])
         previous = {"path": prev_entry["path"], "sha256": prev_entry["sha256"]}
-        previous_findings = [dict(f) for f in prev_comp["findings"]]
+        previous_findings = [
+            _annotate_finding_positions(f, baseline["segments"], [], is_comparison=False)
+            for f in prev_comp["findings"]
+        ]
         previous_summary = _review_summary(prev_comp)
 
     previous_finding_ids = (
@@ -778,9 +856,14 @@ def _build_case(document, review_dir, *, strict_probe, require_run_dir, root=Non
     if candidate is not None:
         assets.update(candidate["assets"])
 
-    primary_time = previous_findings[0].get("time_seconds") if previous_findings else None
+    primary_baseline_time = (
+        previous_findings[0].get("baseline_time_seconds") if previous_findings else None
+    )
+    primary_candidate_time = (
+        previous_findings[0].get("candidate_time_seconds") if previous_findings else None
+    )
 
-    def _public_video(ver):
+    def _public_video(ver, primary_time):
         primary_still = _closest_still(ver["stills"], primary_time)
         return {
             "url": f"/media/{ver['role']}.mp4",
@@ -826,13 +909,13 @@ def _build_case(document, review_dir, *, strict_probe, require_run_dir, root=Non
         for fe_entry in ver["evidence_entries"]:
             _add_evidence(fe_entry)
     for finding in previous_findings:
-        t = finding.get("time_seconds")
-        for ver in (baseline, candidate):
-            if ver is None:
-                continue
-            still = _closest_still(ver["stills"], t)
-            if still is not None:
-                _add_evidence(still)
+        b_still = _closest_still(baseline["stills"], finding.get("baseline_time_seconds"))
+        if b_still is not None:
+            _add_evidence(b_still)
+        if candidate is not None:
+            c_still = _closest_still(candidate["stills"], finding.get("candidate_time_seconds"))
+            if c_still is not None:
+                _add_evidence(c_still)
     if not previous_findings:
         for still in target_ver["stills"][:12]:
             _add_evidence(still)
@@ -864,8 +947,10 @@ def _build_case(document, review_dir, *, strict_probe, require_run_dir, root=Non
         "findings": previous_findings,
         "claimed_addressed": list(claimed),
         "videos": {
-            "baseline": _public_video(baseline),
-            "candidate": _public_video(candidate) if candidate is not None else None,
+            "baseline": _public_video(baseline, primary_baseline_time),
+            "candidate": (
+                _public_video(candidate, primary_candidate_time) if candidate is not None else None
+            ),
         },
         "audit": audit_summary,
         "reviews": {
@@ -877,11 +962,15 @@ def _build_case(document, review_dir, *, strict_probe, require_run_dir, root=Non
             "latest_saved": latest_saved,
         },
     }
+    verified_videos = [("baseline", baseline["video_entry"])]
+    if candidate is not None:
+        verified_videos.append(("candidate", candidate["video_entry"]))
     return ReviewCase(
         payload=payload,
         assets=assets,
         target_video_path=target_ver["video_entry"]["path"],
         target_sha256=target_ver["video_entry"]["sha256"],
+        verified_videos=verified_videos,
         review_dir=review_dir,
         previous=previous,
         previous_finding_ids=previous_finding_ids,
@@ -988,6 +1077,27 @@ def _legacy_version_spec(root, role):
     }
 
 
+def _legacy_export_version_spec(spec):
+    """Prefer receipt-local video path when identical so exported review-case.json is strict."""
+    exported = copy.deepcopy(spec)
+    try:
+        receipt_entry, receipt_data = _read_json(
+            spec["receipt"]["path"], expected=spec["receipt"]["sha256"], label="legacy receipt"
+        )
+        raw_video = receipt_data.get("video")
+        if type(raw_video) is str and Path(raw_video).is_absolute():
+            run_root = Path(receipt_entry["path"]).parent
+            candidate_video = _resolve_regular(raw_video, root=run_root, label="legacy run video")
+            if digest(candidate_video) == spec["video"]["sha256"]:
+                exported["video"] = {
+                    "path": str(candidate_video),
+                    "sha256": spec["video"]["sha256"],
+                }
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return exported
+
+
 def _load_legacy_pilot_dir(root, review_dir):
     """Read-only edge adapter for the retained legacy pilot directory layout."""
     root = Path(root).resolve(strict=True)
@@ -1036,7 +1146,13 @@ def _load_legacy_pilot_dir(root, review_dir):
         "audit": {"path": str(audit_path), "sha256": digest(audit_path)},
         "claimed_addressed": claimed,
     }
-    return _build_case(document, review_dir, strict_probe=False, require_run_dir=False, root=root)
+    case = _build_case(document, review_dir, strict_probe=False, require_run_dir=False, root=root)
+    case.export_document = dict(
+        document,
+        baseline=_legacy_export_version_spec(baseline_spec),
+        candidate=_legacy_export_version_spec(candidate_spec),
+    )
+    return case
 
 
 def load_case(case_path, review_dir):
@@ -1054,9 +1170,24 @@ def load_case(case_path, review_dir):
     raise ValueError(f"case path does not exist: {case_path}")
 
 
-def write_case_file(output_path, document):
-    """Write normalized review-case.json exclusively (O_EXCL, 0600)."""
+def write_case_file(output_path, document, *, review_dir=None, validate_strict=True):
+    """Write normalized review-case.json exclusively (O_EXCL, 0600) after strict check."""
     target = Path(output_path).expanduser()
+    if target.exists() or target.is_symlink():
+        raise FileExistsError(f"review case output already exists: {target}")
+    if validate_strict:
+        try:
+            _build_case(
+                document,
+                review_dir if review_dir is not None else target.parent,
+                strict_probe=True,
+                require_run_dir=True,
+            )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError(
+                f"cannot export review-case.json: input does not satisfy strict review-case "
+                f"requirements ({exc})"
+            ) from exc
     payload = (json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode(
         "utf-8"
     )
@@ -1124,10 +1255,12 @@ def main(argv=None):
             )
         else:
             case = load_case(args.case, args.reviews_dir)
-        if args.write_case is not None:
-            written = write_case_file(args.write_case, case.case_document)
-            print(f"Wrote normalized review case to {written}", flush=True)
         args.reviews_dir.mkdir(parents=True, exist_ok=True)
+        if args.write_case is not None:
+            written = write_case_file(
+                args.write_case, case.export_document, review_dir=args.reviews_dir
+            )
+            print(f"Wrote normalized review case to {written}", flush=True)
         with make_server(case, port=args.port) as server:
             print(f"Review workbench at http://127.0.0.1:{server.server_port}/", flush=True)
             print(f"New assessments go to {args.reviews_dir.resolve()}", flush=True)

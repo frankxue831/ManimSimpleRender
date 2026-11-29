@@ -581,7 +581,7 @@ def main(argv=None):
         subprocess.SubprocessError,
     ) as exc:
         parser.exit(2, f"audio failed: {exc}\n")
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    print(json.dumps(result, ensure_ascii=True, indent=2))
     return 0
 
 
