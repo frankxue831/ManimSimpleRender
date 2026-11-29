@@ -4,6 +4,7 @@ Inspired by the former voice_bridge/voice_tools checks, without their GUI,
 caption pipeline, TTS, subprocess entry point or video re-encoding.
 """
 
+import argparse
 from collections.abc import Mapping
 from fractions import Fraction
 import hashlib
@@ -517,3 +518,72 @@ def preview_audio(audio_manifest, output_dir, tool_timeout=30):
     )
     _write(root / "manifest.json", result)
     return dict(result, manifest_path=str(root / "manifest.json"))
+
+
+def _load_cues_map(path):
+    mapping = _read(Path(path).expanduser().resolve(strict=True))
+    if (
+        not isinstance(mapping, dict)
+        or not mapping
+        or any(
+            type(k) is not str or not k.strip() or type(v) is not str or not v.strip()
+            for k, v in mapping.items()
+        )
+    ):
+        raise ValueError("cues mapping JSON must be a non-empty object mapping cue_id to WAV path")
+    return mapping
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="operation", required=True)
+    bind_cmd = sub.add_parser("bind", help="Freeze cue-to-WAV mapping against a caption manifest")
+    bind_cmd.add_argument("--captions", required=True, help="Caption sidecar manifest.json")
+    bind_cmd.add_argument(
+        "--cues",
+        required=True,
+        help="Strict JSON object mapping each cue ID to a local .wav path",
+    )
+    bind_cmd.add_argument("--output-dir", required=True, help="New directory for audio binding")
+    bind_cmd.add_argument("--tool-timeout", type=float, default=30)
+
+    verify_cmd = sub.add_parser("verify", help="Verify a frozen audio binding manifest.json")
+    verify_cmd.add_argument("--manifest", required=True, help="Audio binding manifest.json")
+
+    preview_cmd = sub.add_parser("preview", help="Mux a verified audio binding into preview.mp4")
+    preview_cmd.add_argument("--manifest", required=True, help="Audio binding manifest.json")
+    preview_cmd.add_argument("--output-dir", required=True, help="New directory for audio preview")
+    preview_cmd.add_argument("--tool-timeout", type=float, default=30)
+
+    args = parser.parse_args(argv)
+    try:
+        if args.operation == "bind":
+            result = bind_audio(
+                args.captions,
+                _load_cues_map(args.cues),
+                args.output_dir,
+                tool_timeout=args.tool_timeout,
+            )
+        elif args.operation == "verify":
+            result = verify_audio(args.manifest)
+        else:
+            result = preview_audio(
+                args.manifest,
+                args.output_dir,
+                tool_timeout=args.tool_timeout,
+            )
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        RuntimeError,
+        subprocess.SubprocessError,
+    ) as exc:
+        parser.exit(2, f"audio failed: {exc}\n")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -94,10 +94,13 @@ flow `UI -> controller -> services` (`config`, `scenes`, `environment`, `render`
   `evidence_export.py`, `evidence_io.py`, `evidence_sheets.py`), isolated launcher
   (`python -I scene_production/launcher.py`), completion reader (`completion.py`),
   submodules with `python -m scene_production.<module>` CLIs (`agent`, `revision`,
-  `portable`, `visual_frames`, `editorial`, and opt-in `handoff/`), and Python-only APIs
-  (`captions.py`, `audio.py`). See [scene production](docs/scene-production.md),
-  [portable projects](docs/portable-projects.md), and
-  [editorial review](docs/editorial-review.md).
+  `portable`, `visual_frames`, `editorial`, `review_workbench`, `captions`, `audio`,
+  and opt-in `handoff/`), and author-imported runtime helpers (`scene_kit/`, never
+  imported by parent `scene_production/` modules as enforced by
+  `tests/test_architecture.py`). See [scene production](docs/scene-production.md),
+  [portable projects](docs/portable-projects.md),
+  [editorial review](docs/editorial-review.md), and
+  [local review workbench](docs/review-workbench.md).
 - `tests/`: Headless unit tests, multi-tier automation (`tests/e2e/`), explainer
   tests (`tests/explainer_tests/`), shared fixtures (`tests/support/`), the architecture
   guard ([`tests/test_architecture.py`](tests/test_architecture.py)), and the ASCII guard

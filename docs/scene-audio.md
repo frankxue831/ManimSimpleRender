@@ -14,6 +14,29 @@ silent-only. Both binding and preview receipts explicitly record
 `semantic_acceptance: false`, `listened: false`, and `revision_eligible: false`.
 Hashes identify bytes, not meaning, voice quality, authenticity, or approval.
 
+## Command-line interface
+
+Prepare a strict JSON object (`cues.json`) mapping every caption cue ID to its local `.wav` path,
+for example `{"intro": "/abs/intro.wav", "explanation": "/abs/explanation.wav"}`:
+
+```sh
+python -m scene_production.audio bind \
+  --captions caption-sidecars/captions-EXPLICIT-ID/manifest.json \
+  --cues cues.json \
+  --output-dir deliverables/audio-inputs-01 \
+  [--tool-timeout 30]
+
+python -m scene_production.audio verify \
+  --manifest deliverables/audio-inputs-01/manifest.json
+
+python -m scene_production.audio preview \
+  --manifest deliverables/audio-inputs-01/manifest.json \
+  --output-dir deliverables/audio-preview-01 \
+  [--tool-timeout 30]
+```
+
+Each subcommand prints JSON to stdout and exits `0` on success or `2` on validation/input error.
+
 ## Python API
 
 First create a caption sidecar using the workflow in
