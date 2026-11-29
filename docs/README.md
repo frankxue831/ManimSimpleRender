@@ -63,6 +63,7 @@ completed, and failed runs across the Desktop GUI, `scene-production`/reinspecti
 - [Audio previews](scene-audio.md) (`scene_production.audio` API): checksum-locked PCM WAV bindings against a caption `manifest.json` and separate narrated MP4 previews written into nonexistent output directories.
 - [Frame evidence and caption-linked samples](scene-frame-samples.md) (`python -m scene_production.visual_frames`): expanded beyond initial timeline samples with bounded native PNGs, timeline coverage indexes, and labeled contact-sheet grids from `--from-run` or `--captions` into a nonexistent output directory.
 - [Editorial review](editorial-review.md) (`python -m scene_production.editorial`): findings and candidate comparisons tied to a run or revision version, recording JSON and SHA-256 hashes of any `.mp4` into a nonexistent output file without decoding media.
+- [Local review workbench](review-workbench.md) (`python -m scene_production.review_workbench`): loopback browser workbench for silent `Scene` Stage-1 first-draft review (`--from-run`), Stage-2 before/after comparison (`review-case.json`), and legacy pilot archives, recording `0..N` timestamped editorial v2 findings.
 - [Logging and diagnostics](logging-and-diagnostics.md) (reference guide): run and attempt log locations, phase timing records, and failure triage.
 
 Media-checking helpers verify declared container/stream formats and SHA-256 byte identities

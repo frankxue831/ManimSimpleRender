@@ -63,6 +63,7 @@ namespaces = false
 [tool.setuptools.package-data]
 "app.config" = ["config.v2.json"]
 "app.ui" = ["theme.qss"]
+"scene_production" = ["review_workbench.html"]
 
 [tool.pytest.ini_options]
 # CI runs `python -m unittest discover -s tests`; this keeps pytest on the same

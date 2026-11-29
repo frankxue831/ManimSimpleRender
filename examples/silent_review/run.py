@@ -143,6 +143,30 @@ def execute(output):
     )
     current = editorial.compare(second, after_video)
     save(output / "comparison-candidate.json", current)
+    review_case = {
+        "schema_version": 1,
+        "stage": "comparison",
+        "title": "SilentReview",
+        "target_role": "candidate",
+        "media_kind": "silent_scene",
+        "baseline": {
+            "video": {"path": str(before_video), "sha256": digest(before_video)},
+            "receipt": {"path": str(before_receipt), "sha256": digest(before_receipt)},
+            "frame_evidence": None,
+            "review": {"path": str(first), "sha256": digest(first)},
+        },
+        "candidate": {
+            "video": {"path": str(after_video), "sha256": digest(after_video)},
+            "receipt": {"path": str(after_receipt), "sha256": digest(after_receipt)},
+            "frame_evidence": None,
+            "review": {"path": str(second), "sha256": digest(second)},
+        },
+        "previous_review": None,
+        "audit": {"path": str(output / "audit.json"), "sha256": digest(output / "audit.json")},
+        "claimed_addressed": ["F1"],
+    }
+    review_case_path = output / "review-case.json"
+    save(review_case_path, review_case)
     result = {
         "fixture_only": True,
         "baseline_video": str(before_video),
@@ -152,6 +176,7 @@ def execute(output):
         "snapshot": snapshot,
         "baseline_review": str(first),
         "candidate_review": str(second),
+        "review_case": str(review_case_path),
         "audit_status": audit["status"],
         "previous_assessment_current": stale["assessment_current"],
         "candidate_assessment_current": current["assessment_current"],
