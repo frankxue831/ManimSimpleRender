@@ -261,6 +261,46 @@ class EditorialReviewTests(unittest.TestCase):
         first.write_text("{}")
         self.assertFalse(editorial.compare(second, self.video)["previous_review_unchanged"])
 
+    def test_expected_hashes_reject_changed_video_or_previous_review(self):
+        first, second = self.root / "first.json", self.root / "second.json"
+        recorded_first = editorial.record_review(
+            self.video,
+            self.assessment,
+            first,
+            expected_video_sha256=editorial.digest(self.video),
+        )
+        self.assertEqual(recorded_first["video"]["sha256"], editorial.digest(self.video))
+        first_sha = editorial.digest(first)
+        with self.assertRaisesRegex(ValueError, "candidate video changed"):
+            editorial.record_review(
+                self.video,
+                self.assessment,
+                second,
+                expected_video_sha256="0" * 64,
+            )
+        self.assertFalse(second.exists())
+        with self.assertRaisesRegex(ValueError, "original review changed"):
+            editorial.record_review(
+                self.video,
+                self.assessment,
+                second,
+                previous=first,
+                addresses=["F1"],
+                expected_video_sha256=editorial.digest(self.video),
+                expected_previous_sha256="0" * 64,
+            )
+        self.assertFalse(second.exists())
+        recorded_second = editorial.record_review(
+            self.video,
+            self.assessment,
+            second,
+            previous=first,
+            addresses=["F1"],
+            expected_video_sha256=editorial.digest(self.video),
+            expected_previous_sha256=first_sha,
+        )
+        self.assertEqual(recorded_second["previous"]["review"]["sha256"], first_sha)
+
 
 if __name__ == "__main__":
     unittest.main()

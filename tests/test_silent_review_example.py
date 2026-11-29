@@ -99,6 +99,9 @@ class SilentReviewExampleTests(unittest.TestCase):
             "timeline_sha256": digest(folder / "timeline.json"),
             "video": str(folder / "video.mp4"),
             "video_sha256": digest(folder / "video.mp4"),
+            "probe": {
+                "streams": [{"index": 0, "codec_type": "video", "width": 854, "height": 480}]
+            },
             "command": ["python", "-m", "manim", str(project / "scene.py"), "SilentReview"],
             "frames": [
                 {
@@ -195,6 +198,63 @@ class SilentReviewExampleTests(unittest.TestCase):
         self.assertEqual(result["audit_status"], "needs_review")
         self.assertEqual(result["candidate_decision"], "needs_review")
         self.assertEqual(result["readiness"], "not_determined")
+
+    def test_emitted_review_case_opens_in_review_workbench(self):
+        from scene_production import editorial
+        from scene_production.review_workbench import load_case
+
+        def fake_audit(snapshot, candidate_receipt, targets):
+            base_receipt = self.output / "baseline/result.json"
+            base_video = self.output / "baseline/video.mp4"
+            cand_video = self.output / "candidate/video.mp4"
+            return {
+                "status": "unchanged_non_target",
+                "targets": list(targets),
+                "sections": [
+                    {
+                        "id": "context",
+                        "before_frames": [0, 30],
+                        "after_frames": [0, 30],
+                        "raw_rgba_equal": True,
+                        "decoded_equal": True,
+                    }
+                ],
+                "baseline": {
+                    "video_sha256": digest(base_video),
+                    "receipt_sha256": digest(base_receipt),
+                },
+                "candidate": {
+                    "video_sha256": digest(cand_video),
+                    "receipt_sha256": digest(candidate_receipt),
+                },
+            }
+
+        with patch.object(run, "render_attempt", side_effect=self.fake_render):
+            with patch.object(revision, "audit", side_effect=fake_audit):
+                result = run.execute(self.output)
+        review_case_path = Path(result["review_case"])
+        self.assertTrue(review_case_path.is_file())
+        reviews_dir = self.root / "workbench-reviews"
+        case = load_case(review_case_path, reviews_dir)
+        self.assertEqual(case.payload["stage"], "comparison")
+        self.assertEqual(case.payload["title"], "SilentReview")
+        self.assertEqual([f["id"] for f in case.payload["findings"]], ["F1"])
+        self.assertEqual(case.payload["claimed_addressed"], ["F1"])
+        self.assertEqual(case.payload["audit"]["protected_frames"], 30)
+        saved = case.save(
+            {
+                "reviewer": "Human Reviewer",
+                "scope": "Checked lookup highlight",
+                "decision": "approved",
+                "sha256": digest(result["candidate_video"]),
+                "addressed": ["F1"],
+                "findings": [],
+            }
+        )
+        comp = editorial.compare(reviews_dir / saved["review"], result["candidate_video"])
+        self.assertTrue(comp["assessment_current"])
+        self.assertEqual(comp["decision"], "approved")
+        self.assertEqual(comp["previous"]["review"]["sha256"], digest(result["baseline_review"]))
 
 
 if __name__ == "__main__":

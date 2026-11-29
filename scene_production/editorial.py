@@ -191,15 +191,31 @@ def _load(path):
     return data
 
 
-def record_review(video, assessment, output, previous=None, addresses=()):
+def record_review(
+    video,
+    assessment,
+    output,
+    previous=None,
+    addresses=(),
+    *,
+    expected_video_sha256=None,
+    expected_previous_sha256=None,
+):
     """Create an exclusive review record; no file is overwritten."""
     _assessment(assessment)
     video_entry = _entry(video)
+    if expected_video_sha256 is not None and video_entry["sha256"] != expected_video_sha256:
+        raise ValueError("candidate video changed since the review page was loaded")
     evidence = [_entry(path) for path in assessment["evidence"]]
     addresses = list(addresses)
     prior = None
     if previous is not None:
         prior_entry = _entry(previous)
+        if (
+            expected_previous_sha256 is not None
+            and prior_entry["sha256"] != expected_previous_sha256
+        ):
+            raise ValueError("original review changed since the review page was loaded")
         prior_data = _load(previous)
         valid = {item["id"] for item in prior_data["assessment"]["findings"]}
         if len(set(addresses)) != len(addresses) or not set(addresses) <= valid:

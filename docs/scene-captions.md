@@ -61,6 +61,25 @@ This command never overwrites an existing draft. Its output remains unverified
 until separately bound and inspected; binding still does not establish that the
 text is visible on screen.
 
+## Command-line interface
+
+```sh
+python -m scene_production.captions bind \
+  --from-run /absolute/render-run/result.json \
+  --events /absolute/events.json \
+  --output-dir /absolute/caption-sidecars \
+  [--tool-timeout 30]
+
+python -m scene_production.captions verify \
+  --manifest /absolute/caption-sidecars/captions-ID/manifest.json
+
+python -m scene_production.captions verify-revision \
+  --before /absolute/caption-sidecars/captions-OLD/manifest.json \
+  --after /absolute/caption-sidecars/captions-NEW/manifest.json
+```
+
+Each subcommand prints JSON to stdout and exits `0` on success or `2` on validation/input error.
+
 ## Stable Python API
 
 ```python

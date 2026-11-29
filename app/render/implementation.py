@@ -14,7 +14,11 @@ from app.render.diagnostics import exception_type, utc_timestamp
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[2]
 _PACKAGES = ("app", "explainer", "scene_production")
-_RESOURCES = ("app/config/config.v2.json", "app/ui/theme.qss")
+_RESOURCES = (
+    "app/config/config.v2.json",
+    "app/ui/theme.qss",
+    "scene_production/review_workbench.html",
+)
 
 
 def _raise_walk_error(error):

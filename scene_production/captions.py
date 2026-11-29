@@ -4,10 +4,12 @@ No rendering, OCR, source execution or storyboard edits occur here. Hashes detec
 changed bytes, not dishonest producers. Sidecars depend on the retained run.
 """
 
+import argparse
 from fractions import Fraction
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 
 from app.render.subtitle_draft import coverage_stats, load_events, render_draft
@@ -273,3 +275,52 @@ def verify_text_revision(before_manifest, after_manifest):
         "video_sha256": before["video"]["sha256"],
         "notice": "Annotation text comparison only; no video pixels were changed or accepted.",
     }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="operation", required=True)
+    bind_cmd = sub.add_parser("bind", help="Bind author events.json to a completed render receipt")
+    bind_cmd.add_argument("--from-run", required=True, help="Original successful run result.json")
+    bind_cmd.add_argument("--events", required=True, help="Author caption events.json")
+    bind_cmd.add_argument("--output-dir", required=True, help="Parent directory for new sidecar")
+    bind_cmd.add_argument("--tool-timeout", type=float, default=30)
+
+    verify_cmd = sub.add_parser("verify", help="Verify an existing caption sidecar manifest.json")
+    verify_cmd.add_argument("--manifest", required=True, help="Caption sidecar manifest.json")
+
+    rev_cmd = sub.add_parser(
+        "verify-revision",
+        help="Verify a single annotation text change between two caption sidecar manifests",
+    )
+    rev_cmd.add_argument("--before", required=True, help="Original caption sidecar manifest.json")
+    rev_cmd.add_argument("--after", required=True, help="Revised caption sidecar manifest.json")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.operation == "bind":
+            result = bind(
+                args.from_run,
+                args.events,
+                args.output_dir,
+                tool_timeout=args.tool_timeout,
+            )
+        elif args.operation == "verify":
+            result = verify_sidecar(args.manifest)
+        else:
+            result = verify_text_revision(args.before, args.after)
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        RuntimeError,
+        subprocess.SubprocessError,
+    ) as exc:
+        parser.exit(2, f"captions failed: {exc}\n")
+    print(json.dumps(result, ensure_ascii=True, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

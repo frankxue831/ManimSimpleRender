@@ -8,6 +8,26 @@ All notable changes to this project are listed here. The format follows
 
 ### Added
 
+- **Generalized local review workbench (`python -m scene_production.review_workbench`)**: Add
+  a loopback browser workbench covering Stage-1 first-draft review (`--from-run` with optional
+  `--frame-evidence`, `--previous-review`, and exclusive `--write-case`), Stage-2 candidate
+  comparison (`review-case.json`, also emitted by `python -m examples.silent_review.run`), and
+  read-only legacy pilot directories, with `0..N` timestamped findings, bounded-memory
+  stat-verified HTTP `Range` serving, monotonic `review-NNNN.json` saving anchored to
+  `baseline.review`, expected-hash guards on `editorial.record_review`, and wheel packaging
+  verification ([`docs/review-workbench.md`](docs/review-workbench.md)).
+- **Write-ahead revision rollback and deterministic timeline shifting**: Extend
+  `python -m scene_production.revision apply` and `restore` with `--record <applied.json>`
+  for crash-safe rollback after failed candidate renders (aborting on subsequent manual edits),
+  and add `python -m scene_production.revision timeline-shift` for exact integer-frame segment
+  shifting with write-ahead `--record` updates
+  ([`docs/scene-revision.md`](docs/scene-revision.md)).
+- **Thin `captions` / `audio` CLIs and `scene_production.scene_kit`**: Add
+  `python -m scene_production.captions {bind,verify,verify-revision}` and
+  `python -m scene_production.audio {bind,verify,preview}` CLI wrappers
+  ([`docs/scene-captions.md`](docs/scene-captions.md), [`docs/scene-audio.md`](docs/scene-audio.md)),
+  plus the `scene_production/scene_kit/` subpackage (`scene_font`, `schematic`) guarded by
+  static AST import rules in `tests/test_architecture.py`.
 - **Opt-in aligned revision capture**: `scene_production.revision capture
   --require-aligned` requires native section traces and matching inspection
   windows before creating a version snapshot. Default capture behavior and

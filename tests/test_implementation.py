@@ -21,6 +21,7 @@ class ImplementationIdentityTests(unittest.TestCase):
             "scene_production/__init__.py",
             "app/config/config.v2.json",
             "app/ui/theme.qss",
+            "scene_production/review_workbench.html",
         ):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)

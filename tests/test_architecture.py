@@ -151,6 +151,9 @@ class RenderCoreBoundaryTests(unittest.TestCase):
 
 
 class SceneProductionBoundaryTests(unittest.TestCase):
+    SCENE_KIT_PREFIX = os.path.join("scene_production", "scene_kit") + os.sep
+    FRAME_CAPTURE_PATH = os.path.join("scene_production", "frame_capture.py")
+
     def test_scene_production_is_qt_free_and_uses_render_services(self):
         files = _py_files("scene_production")
         self.assertTrue(files)
@@ -168,5 +171,44 @@ class SceneProductionBoundaryTests(unittest.TestCase):
                     or _is_or_under(mod, "app.render.worker")
                     or _is_or_under(mod, "explainer")
                 ):
+                    bad.append(rel + " imports " + mod)
+        self.assertEqual(bad, [])
+
+    def test_only_scene_kit_and_frame_capture_import_manim_or_manimpango(self):
+        files = _py_files("scene_production")
+        self.assertTrue(files)
+        bad = []
+        for path in files:
+            rel = os.path.relpath(path, REPO_ROOT)
+            if rel.startswith(self.SCENE_KIT_PREFIX) or rel == self.FRAME_CAPTURE_PATH:
+                continue
+            for mod in _imported_modules(path, rel):
+                if _is_or_under(mod, "manim") or _is_or_under(mod, "manimpango"):
+                    bad.append(rel + " imports " + mod)
+        self.assertEqual(bad, [])
+
+    def test_scene_production_core_never_imports_scene_kit(self):
+        self.assertTrue(
+            _py_files("scene_production", "scene_kit"),
+            "scene_production/scene_kit subpackage expected",
+        )
+        bad = []
+        for path in _py_files("scene_production"):
+            rel = os.path.relpath(path, REPO_ROOT)
+            if rel.startswith(self.SCENE_KIT_PREFIX):
+                continue
+            for mod in _imported_modules(path, rel):
+                if _is_or_under(mod, "scene_production.scene_kit"):
+                    bad.append(rel + " imports " + mod)
+        self.assertEqual(bad, [])
+
+    def test_scene_production_never_imports_concept_render(self):
+        files = _py_files("scene_production")
+        self.assertTrue(files)
+        bad = []
+        for path in files:
+            rel = os.path.relpath(path, REPO_ROOT)
+            for mod in _imported_modules(path, rel):
+                if _is_or_under(mod, "concept_render"):
                     bad.append(rel + " imports " + mod)
         self.assertEqual(bad, [])

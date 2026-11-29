@@ -249,8 +249,10 @@ jobs:
           python -c "
           from app.config.loader import load_config
           from app.ui.theme import load_stylesheet
+          from importlib.resources import files
           assert load_config().engines, 'config.v2.json did not ship'
           assert load_stylesheet().strip(), 'theme.qss did not ship'
+          assert files('scene_production').joinpath('review_workbench.html').read_text(encoding='utf-8').strip(), 'review_workbench.html did not ship'
           from importlib.metadata import entry_points
           names = {ep.name for ep in entry_points(group='gui_scripts')}
           assert 'manim-simple-render' in names, names
