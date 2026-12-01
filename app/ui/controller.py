@@ -123,7 +123,7 @@ class RenderController(QObject):
         else:
             self.start_render()
 
-    def start_render(self):
+    def start_render(self, *, retry=False):
         if self._state != "idle":
             return  # self-enforcing for all callers (re-entrancy guard, BL-23)
         if self._refresh_changed_input():
@@ -212,7 +212,10 @@ class RenderController(QObject):
         self._render_log_warning = None
         self._render_diagnostics_warning = None
         self._view.reset_progress()
-        self._view.clear_scene_results()
+        # A retry continues the batch. Replace each retried row's previous
+        # outcome when its worker result arrives, leaving other movies openable.
+        if not retry:
+            self._view.clear_scene_results()
         self._view.set_controls_enabled(False)
         self._view.set_rerun_enabled(False)  # can't rerun mid-render; re-evaluated on finish
         self._view.set_button_mode("cancel")
@@ -652,7 +655,7 @@ class RenderController(QObject):
             self._view.set_status("No failed or cancelled scenes to rerun.")
             return
         self._view.select_only(set(keys))
-        self.start_render()
+        self.start_render(retry=True)
 
     def _on_log_file_ready(self, path):
         self._render_log_path = path

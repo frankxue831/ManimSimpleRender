@@ -200,7 +200,8 @@ Then in the window:
 An empty output folder holds the first batch directly. Rendering into an occupied
 folder creates a fresh `render-…` subfolder for each batch, so rerendering a scene
 keeps its earlier output. Each batch uses Manim's usual layout inside its directory.
-**Copy Command** chooses a new destination when the displayed folder is occupied.
+Each **Copy Command** action targets its own `copy-…` subfolder under the output
+folder. Manim creates it when the copied command runs.
 Reusing the same copied shell command invokes Manim directly with that same destination.
 
 > Note: rendering executes the selected Python files via Manim. Only point the app at scripts

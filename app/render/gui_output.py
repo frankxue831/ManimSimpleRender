@@ -32,10 +32,13 @@ def reserve_batch_directory(folder):
 
 
 def copied_batch_directory(folder):
-    """Choose a fresh destination for raw CLI commands copied from the GUI."""
-    if _occupied(folder):
-        return os.path.join(folder, f"render-{secrets.token_hex(8)}")
-    return folder
+    """Give each Copy action its own destination without creating files on copy."""
+    while True:
+        candidate = os.path.join(folder, f"copy-{secrets.token_hex(16)}")
+        try:
+            os.lstat(candidate)
+        except FileNotFoundError:
+            return candidate
 
 
 def _scene_named_files(directory, scene_name, extension):
