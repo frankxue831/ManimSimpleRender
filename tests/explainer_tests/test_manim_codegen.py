@@ -185,22 +185,26 @@ class CodegenTests(unittest.TestCase):
         self.assertIn("evidence.py:56", self.src)
         self.assertIn("evidence.py:205-211", self.src)
         # The example cites its own repo and pins no commit (a pin would go stale
-        # on the next commit), so its badge is the bare 'verified'.
-        self.assertIn("'verified'", self.src)
-        self.assertNotIn("verified @", self.src)
+        # on the next commit), so its badge is the bare 'source tokens matched'.
+        self.assertIn("'source tokens matched'", self.src)
+        self.assertNotIn("source tokens matched @", self.src)
         self.assertIn("FadeIn(code_block)", self.src)
 
     def test_badge_carries_pinned_commit(self):
         # A storyboard that pins meta.source.commit shows it on the badge.
         source = dataclasses.replace(self.sb.source, commit="abc1234")
         src = generate_scene(dataclasses.replace(self.sb, source=source))
-        self.assertIn("verified @ abc1234", src)
+        self.assertIn("source tokens matched @ abc1234", src)
+        source = dataclasses.replace(source, allow_dirty=True)
+        src = generate_scene(dataclasses.replace(self.sb, source=source))
+        self.assertIn("working tree", src)
+        self.assertNotIn("source tokens matched @ abc1234", src)
 
     def test_callout_marked_simplified(self):
         # PD-02 / decision 1: on-screen code is labeled a simplified view, never shown
         # as verbatim source; the verified-source badge still cites the real lines.
         self.assertIn("simplified", self.src)
-        self.assertIn("'verified'", self.src)
+        self.assertIn("'source tokens matched'", self.src)
 
     def test_curve_labels_reach_the_screen(self):
         # CG-03/OQ-01: authored curves[].label must render (a colored legend), so the

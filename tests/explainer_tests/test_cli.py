@@ -12,6 +12,7 @@ import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 from explainer.cite.verifier import CiteFailure
@@ -53,11 +54,54 @@ class CliExitCodeTests(unittest.TestCase):
         with patch("explainer.cli.verify_storyboard", return_value=failures):
             self.assertEqual(_run(["verify", EXAMPLE]), 3)
 
+    def test_verify_separates_a_displayed_number_from_the_matching_source_tokens(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "budget.py").write_text("TOKENS_PER_LINE = 2\n", encoding="utf-8")
+            path = root / "budget.story.yaml"
+            path.write_text(
+                """version: 1
+meta: {title: Budget, source: {repo_root: "."}}
+beats:
+  - id: per-line
+    canvas: {kind: code}
+    code_callout:
+      display: "TOKENS_PER_LINE = 999"
+      cite: "budget.py:1"
+      evidence: ["TOKENS_PER_LINE", "2"]
+    narration: "Each line gets 999 tokens."
+""",
+                encoding="utf-8",
+            )
+            code, out, err = _run_capturing(["verify", str(path)])
+        self.assertEqual(code, 0, err)
+        self.assertIn("TOKENS_PER_LINE = 999", out)
+        self.assertIn("Each line gets 999 tokens.", out)
+        self.assertIn(
+            '[per-line] budget.py:1  OK (2 evidence tokens) ["TOKENS_PER_LINE", "2"]', out
+        )
+
     def test_schema_error_returns_2(self):
         path = os.path.join(tempfile.mkdtemp(prefix="explainer_cli_"), "bad.story.yaml")
         with open(path, "w", encoding="utf-8") as handle:
             handle.write("version: 99\nmeta: {title: t}\nbeats: []\n")
         self.assertEqual(_run(["verify", path]), 2)
+
+    def test_invalid_runtime_reports_validation_error_before_render(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "runtime.story.yaml")
+            with open(EXAMPLE, encoding="utf-8") as handle:
+                template = handle.read()
+            for value in ("soon", "true", "2.5", "-2", ".inf"):
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(
+                        template.replace("target_runtime_s: 60", f"target_runtime_s: {value}")
+                    )
+                for argv in (["verify", path], ["render", path, "-o", "unused.mp4"]):
+                    with self.subTest(value=value, cmd=argv[0]):
+                        code, _, err = _run_capturing(argv)
+                        self.assertEqual(code, 2)
+                        self.assertIn("target_runtime_s", err)
 
 
 # A storyboard that loads and has nothing to cite (so the real gate passes)
@@ -177,8 +221,8 @@ class QualityFlagNormalizationTests(unittest.TestCase):
         ``equals=True``) with a stubbed renderer; return the quality it got."""
         seen = {}
 
-        def fake_render(storyboard, output, quality=None, on_log=None):
-            seen["quality"] = quality
+        def fake_render(storyboard, output, quality=None, on_log=None, *, fps=None):
+            seen["settings"] = quality, fps
             return output
 
         argv = ["render", EXAMPLE, "-o", "/tmp/out.mp4"]
@@ -186,27 +230,28 @@ class QualityFlagNormalizationTests(unittest.TestCase):
         with patch("explainer.cli.render_storyboard", new=fake_render):
             code = _run(argv)
         self.assertEqual(code, 0)
-        return seen["quality"]
+        return seen["settings"]
 
     def test_bare_name_is_normalized_to_flag(self):
-        self.assertEqual(self._render_quality("ql"), "-ql")
-        self.assertEqual(self._render_quality("qp"), "-qp")
+        self.assertEqual(self._render_quality("ql"), ("-ql", None))
+        self.assertEqual(self._render_quality("qp"), ("-qp", None))
 
     def test_dashed_flag_works_only_in_equals_form(self):
         # `--quality -qh` (separate tokens) is structurally unparseable: argparse
         # consumes -qh as a new option before any type conversion runs. The
         # equals form must keep working.
-        self.assertEqual(self._render_quality("-qh", equals=True), "-qh")
+        self.assertEqual(self._render_quality("-qh", equals=True), ("-qh", None))
 
     def test_resolution_height_is_mapped_via_ladder(self):
-        self.assertEqual(self._render_quality("1080p"), "-qh")
-        self.assertEqual(self._render_quality("1440p60"), "-qp")
-        self.assertEqual(self._render_quality("480"), "-ql")
+        self.assertEqual(self._render_quality("1080p"), ("-qh", None))
+        self.assertEqual(self._render_quality("1440p60"), ("-qp", 60))
+        self.assertEqual(self._render_quality("480"), ("-ql", None))
 
     def test_unknown_quality_is_rejected_with_exit_2(self):
-        with self.assertRaises(SystemExit) as cm:
-            _run(["render", EXAMPLE, "-o", "/tmp/out.mp4", "--quality", "potato"])
-        self.assertEqual(cm.exception.code, 2)
+        for invalid in ("potato", "1080p0", "1080p241", "1080pabc"):
+            with self.subTest(value=invalid), self.assertRaises(SystemExit) as cm:
+                _run(["render", EXAMPLE, "-o", "/tmp/out.mp4", "--quality", invalid])
+            self.assertEqual(cm.exception.code, 2)
 
 
 if __name__ == "__main__":

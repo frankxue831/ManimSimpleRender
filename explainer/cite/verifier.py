@@ -288,19 +288,19 @@ def repo_dirty_lines(repo_root, ignore_paths=()):
     The ONE spelling of "is this tree dirty" -- verify_source_state applies it
     at write/verify time and ingest applies it at plan time, so the two can
     never disagree about what counts as the planner's own scratch files versus
-    a real uncommitted change. A repo whose status cannot be read reports as
-    clean here; resolving HEAD is the caller's separate, louder check.
+    a real uncommitted change. A failed probe cannot establish a clean tree.
+    Raise OSError so the caller can report which source-state check failed.
     """
     status = run_git(repo_root, "status", "--porcelain")
     if status.returncode != 0:
-        return []
+        raise OSError(f"cannot read git status of {repo_root}: {status.stderr.strip()}")
     return _dirty_lines(status.stdout, repo_root, ignore_paths)
 
 
 def verify_source_state(source, repo_root=None, ignore_paths=()):
     """Check the repo's git state against the storyboard's claims about it.
 
-    The on-screen badge says "verified @ <commit>", so when ``source.commit``
+    The on-screen badge says "source tokens matched @ <commit>", so when ``source.commit``
     is set it must be substantiated: the repo's HEAD must start with it, and a
     dirty working tree fails unless ``allow_dirty`` (cited lines are read from
     disk, so uncommitted edits could diverge from the claimed commit). With no
@@ -347,7 +347,10 @@ def verify_source_state(source, repo_root=None, ignore_paths=()):
             )
         )
     if not source.allow_dirty:
-        lines = repo_dirty_lines(root, ignore_paths)
+        try:
+            lines = repo_dirty_lines(root, ignore_paths)
+        except OSError as exc:
+            return failures + [SourceStateFailure("git_unavailable", str(exc))]
         if lines:
             changes = len(lines)
             failures.append(

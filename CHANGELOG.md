@@ -184,6 +184,17 @@ All notable changes to this project are listed here. The format follows
 
 ### Fixed
 
+- Editing the desktop input path invalidates previous scene selections before launch.
+  A new batch in an occupied destination receives its own directory. Completed scene
+  rows identify the movie or still image when available, and support opening it directly.
+- Workbench comparisons preserve the occurrence of a repeated segment label. Timed
+  findings are checked against the known target video duration when saved.
+- Explainer strictly validates the dirty-tree option and runtime hint, describes the
+  lexical evidence matched by its citation gate, and honors explicit FPS in resolutions
+  such as `1080p30`. The planning guide writes the draft outside the cited checkout.
+- Agent preflight accepts `--require-frame-tracing` to check the exact Manim version
+  in the isolated interpreter before starting a traced render. The command-line Manim
+  probes allow up to 60 seconds for the first startup on a fresh installation.
 - **Desktop GUI (`app/config/loader.py`)**: Fall back to built-in default configuration when
   reading or decoding packaged `app/config/config.v2.json` fails (#41).
 - **Desktop GUI (`app/ui/main_view.py`)**: Respect the primary **Start Render** / **Cancel Render**

@@ -70,6 +70,14 @@ class LoadStoryboardTests(unittest.TestCase):
         sb = self._load(MINIMAL)  # repo_root: /tmp/repo (absolute)
         self.assertEqual(sb.source.repo_root, "/tmp/repo")
 
+    def test_dirty_permission_requires_a_yaml_boolean(self):
+        for value in ('"false"', '"true"', "1", "0", "null", "[]"):
+            with self.subTest(value=value), self.assertRaisesRegex(StoryboardError, "allow_dirty"):
+                self._load(MINIMAL.replace('"/tmp/repo"', f'"/tmp/repo", allow_dirty: {value}'))
+        for value, expected in (("true", True), ("false", False)):
+            board = self._load(MINIMAL.replace('"/tmp/repo"', f'"/tmp/repo", allow_dirty: {value}'))
+            self.assertIs(board.source.allow_dirty, expected)
+
     def test_unsupported_version_raises(self):
         with self.assertRaises(StoryboardError):
             self._load(MINIMAL.replace("version: 1", "version: 2"))

@@ -219,6 +219,34 @@ class Stage1DraftWorkbenchTests(unittest.TestCase):
         self.assertEqual(reloaded.payload["reviews"]["latest_saved"]["review"], "review-0002.json")
         self.assertEqual(reloaded.payload["reviews"]["latest_saved"]["findings_count"], 2)
 
+    def test_save_bounds_optional_times_by_recorded_duration_or_timeline(self):
+        _, receipt, video = _make_run(self.root / "draft")
+        for measured_duration, end in ((None, 10), (9.98, 9.98)):
+            with self.subTest(measured_duration=measured_duration):
+                if measured_duration is not None:
+                    data = json.loads(receipt.read_text())
+                    data["video_duration_seconds"] = measured_duration
+                    _write_json(receipt, data)
+                case = load_from_run(receipt, self.reviews)
+                finding = {"id": "F1", "observed": "Overlap", "acceptance_question": "Clear?"}
+                submission = {
+                    "reviewer": "Reviewer",
+                    "scope": "Closing",
+                    "decision": "changes_requested",
+                    "sha256": _digest(video),
+                    "findings": [finding],
+                }
+                finding["time_seconds"] = end + 0.01
+                with self.assertRaisesRegex(ValueError, "duration"):
+                    case.save(submission)
+                finding["time_seconds"] = end
+                saved = case.save(submission)
+                self.assertEqual(saved["findings_count"], 1)
+                del finding["time_seconds"]
+                saved = case.save(submission)
+                actual = editorial.compare(self.reviews / saved["review"], video)["findings"]
+                self.assertEqual(actual, [finding])
+
     def test_from_run_rejects_invalid_receipts_and_audio_streams(self):
         _, reinspect, _ = _make_run(self.root / "r-reinspect", operation="reinspect")
         with self.assertRaisesRegex(ValueError, "original render receipt"):
@@ -332,17 +360,19 @@ class Stage2ComparisonWorkbenchTests(unittest.TestCase):
         self.reviews = self.root / "reviews"
         self.reviews.mkdir()
 
-    def _build_comparison_case(self, findings, claimed_addressed):
+    def _build_comparison_case(self, findings, claimed_addressed, *, segments=None):
         _, base_receipt, base_video = _make_run(
             self.root / "baseline",
             scene_name="CompareScene",
             video_bytes=b"baseline-video",
+            segments=segments,
             frames=[(2.0, b"b-png-0"), (8.0, b"b-png-1")],
         )
         _, cand_receipt, cand_video = _make_run(
             self.root / "candidate",
             scene_name="CompareScene",
             video_bytes=b"candidate-video",
+            segments=segments,
             frames=[(2.0, b"c-png-0"), (8.0, b"c-png-1")],
         )
         base_review = self.root / "review-baseline.json"
@@ -405,6 +435,22 @@ class Stage2ComparisonWorkbenchTests(unittest.TestCase):
         }
         case_path = _write_json(self.root / "review-case.json", case_doc)
         return case_path, base_review, cand_video
+
+    def test_finding_in_repeated_segment_maps_to_same_occurrence(self):
+        segments = [
+            {"label": "demo", "start": 0, "end": 3},
+            {"label": "demo", "start": 3, "end": 10},
+        ]
+        finding = {
+            "id": "F1",
+            "time_seconds": 4,
+            "observed": "Overlap",
+            "acceptance_question": "Clear?",
+        }
+        path, _, _ = self._build_comparison_case([finding], [], segments=segments)
+        item = load_case(path, self.reviews).payload["findings"][0]
+        self.assertEqual(item["candidate_time_seconds"], 4)
+        self.assertEqual(item["position_mapping"], "unchanged")
 
     def test_multi_finding_partial_resolution_and_multiple_saves_anchor_to_baseline(self):
         findings = [
@@ -745,7 +791,7 @@ reviewCase = {{
   }}],
   videos: {{
     baseline: {{ stills: [], segments: [] }},
-    candidate: {{ stills: [], segments: [] }},
+    candidate: {{ stills: [], segments: [], duration_seconds: 12 }},
   }},
 }};
 renderPriorFindings();
@@ -769,6 +815,25 @@ unresolvedRadio.checked = false;
 resolvedRadio.dispatch("change");
 const afterResolve = collectSubmissionFindings();
 const mismatchAfter = decisionMismatchMessage("approved", afterResolve.length);
+openNewFindingEditor(13);
+byId("nf-observed").value = "Overlap";
+byId("nf-question").value = "Clear?";
+byId("nf-add-btn").dispatch("click");
+const excessiveTimeAccepted = newFindings.length > 0;
+const excessiveTimeError = byId("nf-error").textContent;
+// A legacy video can receive its browser duration after the finding was added.
+reviewCase.videos.candidate.duration_seconds = null;
+byId("candidate-video").duration = NaN;
+byId("nf-add-btn").dispatch("click");
+const lateFindingTime = newFindings[0]?.time_seconds;
+byId("candidate-video").duration = 12;
+byId("reviewer").value = "Reviewer";
+byId("scope").value = "Closing";
+decisionRadios[0].checked = false;
+decisionRadios[1].checked = true;
+let posted = false;
+global.fetch = async () => {{ posted = true; throw new Error("Unexpected POST"); }};
+byId("review-form").dispatch("submit");
 console.log(JSON.stringify({{
   initialIds: initial.map(f => f.id),
   initialCandTime: initial[0]?.time_seconds,
@@ -776,6 +841,8 @@ console.log(JSON.stringify({{
   mismatchBefore,
   afterResolveIds: afterResolve.map(f => f.id),
   mismatchAfter,
+  excessiveTimeAccepted, excessiveTimeError, lateFindingTime, posted,
+  lateTimeError: byId("save-status").textContent,
 }}));
 """
         proc = subprocess.run(
@@ -794,6 +861,11 @@ console.log(JSON.stringify({{
         )
         self.assertEqual(out["afterResolveIds"], [])
         self.assertEqual(out["mismatchAfter"], "")
+        self.assertFalse(out["excessiveTimeAccepted"])
+        self.assertIn("duration", out["excessiveTimeError"])
+        self.assertEqual(out["lateFindingTime"], 13)
+        self.assertFalse(out["posted"])
+        self.assertIn("duration", out["lateTimeError"])
 
 
 class LegacyPilotReviewWorkbenchTests(unittest.TestCase):

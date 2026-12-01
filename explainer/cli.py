@@ -10,20 +10,27 @@ produced nothing usable.
 """
 
 import argparse
+import json
 import os
 import sys
 
+from app.render.command_builder import display_command
 from app.render.quality import known_quality_flags
 
-from explainer.cite.verifier import verify_storyboard
+from explainer.cite.verifier import verify_source_state, verify_storyboard
 from explainer.codegen.manim_codegen import CodegenError, generate_scene
 from explainer.render.adapter import (
     CitationGateError,
     RenderError,
     render_storyboard,
-    resolution_to_quality,
 )
-from explainer.storyboard.model import StoryboardError, iter_citation_targets, load_storyboard
+from explainer.storyboard.model import (
+    Source,
+    StoryboardError,
+    iter_citation_targets,
+    load_storyboard,
+    resolution_settings,
+)
 from explainer.plan.client import (
     DEFAULT_EFFORT,
     DEFAULT_MAX_TOKENS,
@@ -70,21 +77,24 @@ MAX_BEATS_LIMIT = 20
 
 
 def _quality_flag(value):
-    """argparse type: normalize a human quality spelling to a manim flag.
+    """argparse type: normalize a quality spelling to a preset and optional FPS.
 
     Accepts ``ql``/``qm``/``qh``/``qp``/``qk`` with or without the leading dash,
     or a resolution height like ``1080``/``1080p``/``1440p60`` (parsed by the
-    same ``resolution_to_quality`` that handles ``theme.resolution``). The
+    same parser that handles ``theme.resolution``). The
     natural spelling ``--quality -ql`` is eaten by argparse (the dash starts a
     new option), so the bare forms are the recommended ones.
     """
     raw = str(value).strip()
     flag = raw if raw.startswith("-") else f"-{raw}"
     if flag in known_quality_flags():
-        return flag
-    from_height = resolution_to_quality(raw, fallback=None)
+        return flag, None
+    try:
+        from_height, fps = resolution_settings(raw, fallback=None)
+    except StoryboardError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
     if from_height:
-        return from_height
+        return from_height, fps
     raise argparse.ArgumentTypeError(
         f"unknown quality {value!r} (accepted: ql/qm/qh/qp/qk, with or without "
         f"a leading dash, or a height like 480/720p/1080p30/1440/2160)"
@@ -103,14 +113,33 @@ def _verify(args):
         for failure in failures:
             print(f"  {failure}", file=sys.stderr)
         return 3
-    print(f"citation gate OK: every cited fact verified against {storyboard.source.repo_root}")
+    print(f"citation gate OK: cited evidence matched source lines in {storyboard.source.repo_root}")
     if storyboard.source.commit:
-        # The gate just confirmed HEAD matches this claim (verify_source_state),
-        # so the on-screen "verified @ <commit>" badge is substantiated.
         print(f"  commit: {storyboard.source.commit}  OK (repo HEAD matches)")
+        if storyboard.source.allow_dirty:
+            print("  evidence checked in working tree (local changes permitted)")
     for beat in storyboard.beats:
-        for cite, evidence in iter_citation_targets(beat):
-            print(f"  [{beat.id}] {cite}  OK ({len(evidence)} evidence tokens)")
+        citations = list(iter_citation_targets(beat))
+        if not citations:
+            continue
+        print(f"  [{beat.id}] Narration: {beat.narration}")
+        if beat.caption:
+            print(f"    Caption: {beat.caption}")
+        if beat.code_callout:
+            print(f"    Display ({beat.code_callout.cite}): {beat.code_callout.display}")
+            for region in beat.code_callout.regions:
+                if region.narration:
+                    print(f"    Region narration: {region.narration}")
+        diagram = beat.canvas.diagram
+        if diagram:
+            for item in (*diagram.nodes, *diagram.edges):
+                if item.cite:
+                    print(f"    Diagram ({item.cite}): {item.label}")
+                    if item.narration:
+                        print(f"    Diagram narration: {item.narration}")
+        for cite, evidence in citations:
+            tokens = json.dumps(evidence, ensure_ascii=False)
+            print(f"  [{beat.id}] {cite}  OK ({len(evidence)} evidence tokens) {tokens}")
     # Codegen is pure (no manim, no network), so a storyboard that cannot become
     # a scene fails verify, including in CI without manim, instead of passing
     # verify and failing only at render. It runs only on a gate-clean
@@ -125,9 +154,10 @@ def _verify(args):
 
 
 def _render(args):
+    quality, fps = args.quality or (None, None)
     try:
         out = render_storyboard(
-            args.storyboard, args.output, quality=args.quality, on_log=lambda line: print(line)
+            args.storyboard, args.output, quality=quality, fps=fps, on_log=print
         )
     except (StoryboardError, CodegenError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -333,8 +363,25 @@ def _plan(args):
         return 3 if exc.kind == "citation" else 6
 
     print(f"planned: {written}")
-    print(f"  {len(document['beats'])} beat(s), verified against {factsheet.repo_root}")
-    print(f"  next: explainer render {written} -o out.mp4")
+    print(f"  {len(document['beats'])} beat(s), source tokens matched in {factsheet.repo_root}")
+    source = Source(factsheet.repo_root, commit=factsheet.commit, allow_dirty=factsheet.dirty)
+    failures = verify_source_state(source)
+    if failures:
+        print("  The saved plan needs a source-state check before rendering:", file=sys.stderr)
+        for failure in failures:
+            if failure.reason == "dirty_tree":
+                print(
+                    "  The pinned checkout has uncommitted changes. If the new draft is "
+                    "the change, move it outside the checkout or into a Git-ignored directory. "
+                    f"Set meta.source.repo_root in the moved draft to {source.repo_root!r} "
+                    "(or its path relative to the new draft), then run explainer verify on it.",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"  {failure}", file=sys.stderr)
+        return 0
+    video = written + ".mp4"
+    print("  next: " + display_command(["explainer", "render", written, "-o", video]))
     return 0
 
 
@@ -357,7 +404,8 @@ def main(argv=None):
         default=None,
         type=_quality_flag,
         help="render quality: ql/qm/qh/qp/qk (dash optional; use --quality=-ql for the "
-        "dashed form) or a height like 1080p; default derives from theme.resolution",
+        "dashed form), a height like 1080p, or height and frame rate like 1080p30; "
+        "default derives from theme.resolution",
     )
     render.set_defaults(fn=_render)
 

@@ -14,12 +14,10 @@ import runpy
 import sys
 import tempfile
 
+from app.render import FRAME_TRACING_MANIM_VERSION
 from app.render.command_builder import display_command
 
 from .frame_trace import FrameTrace
-
-# Private writer hooks are validated against the render extras' exact Manim pin.
-_CAPTURE_MANIM_VERSION = "0.22.1"
 
 
 class _CaptureState:
@@ -115,12 +113,12 @@ def main():
     import manim
 
     version = getattr(manim, "__version__", "unknown")
-    if version != _CAPTURE_MANIM_VERSION:
+    if version != FRAME_TRACING_MANIM_VERSION:
         install = display_command(
-            [sys.executable, "-m", "pip", "install", f"manim=={_CAPTURE_MANIM_VERSION}"]
+            [sys.executable, "-m", "pip", "install", f"manim=={FRAME_TRACING_MANIM_VERSION}"]
         )
         raise RuntimeError(
-            f"Frame tracing requires Manim {_CAPTURE_MANIM_VERSION}; found {version}. "
+            f"Frame tracing requires Manim {FRAME_TRACING_MANIM_VERSION}; found {version}. "
             f"Install the supported version in this interpreter: {install}"
         )
     source = Path(sys.argv[1]).resolve()

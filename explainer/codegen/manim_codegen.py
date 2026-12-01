@@ -349,16 +349,15 @@ def _emit_provenance(callout, source, theme):
     """A compact provenance row rendered under the code block.
 
     Shows ``<basename>:<line>`` + an amber ``simplified`` tag (the on-screen code is
-    a teaching simplification, never claimed verbatim) + a green ``verified @
+    a teaching simplification, never claimed verbatim) + a green ``source tokens matched @
     <commit>`` badge. So the differentiator -- every on-screen code fact checked
     against real source -- is visible in the video, while honesty about the display
     is explicit; ``explainer verify`` proves the exact source tokens.
     """
     cite_label = cite_basename(callout.cite or "")
-    badge = f"verified @ {source.commit}" if source.commit else "verified"
     # Same provenance row the diagram beat renders -- share the one builder so the
     # font/order/spacing can never drift between the code and diagram paths.
-    return badge_lines("provenance", cite_label, badge, theme.accent_confirmed)
+    return badge_lines("provenance", cite_label, source.citation_badge, theme.accent_confirmed)
 
 
 def _emit_voiced_play(level, plays):

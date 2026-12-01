@@ -5,13 +5,13 @@
 #
 # No meta.source.commit, for the same reason as evidence-budget.story.yaml: the
 # example lives in the repo it cites, so a pinned commit would stop matching HEAD
-# on the next commit. The on-screen badge therefore says "verified" (no commit).
+# on the next commit. The on-screen badge therefore says "source tokens matched" (no commit).
 #
 # First drafted with `explainer plan` (provider grok), then rewritten by hand;
 # the opening display-versus-evidence beat is new.
 version: 1
 meta:
-  title: "What the verified badge actually promises"
+  title: "What matching source tokens proves"
   subtitle: "Explainer Engine - the citation gate"
   source:
     repo_url: "https://github.com/frankxue831/ManimSimpleRender"
@@ -95,7 +95,7 @@ beats:
         - { lines: [1, 2, 3], emphasis: normal, narration: "If code moves down a line, the range's first line usually loses its evidence." }
         - { lines: [4], emphasis: strong, narration: "Then the cite fails instead of keeping its badge." }
     claims:
-      - cite: "explainer/cite/verifier.py:386-388"
+      - cite: "explainer/cite/verifier.py:389-391"
         evidence: ["failure = _cite_failure(beat.id, cite, lines, evidence) if failure: failures.append(failure)"]
     caption: "evidence must sit on the first and the last cited line"
     narration: >
@@ -111,7 +111,7 @@ beats:
             if repo_dirty_lines(root):
                 failures.append("dirty_tree")
       language: python
-      cite: "explainer/cite/verifier.py:341-355"
+      cite: "explainer/cite/verifier.py:341-358"
       evidence:
         - "if not actual.lower().startswith(claimed):"
         - 'failures.append( SourceStateFailure( "commit_mismatch",'
@@ -124,10 +124,10 @@ beats:
     claims:
       - cite: "explainer/cite/verifier.py:314-315"
         evidence: ["if not source.commit: return []"]
-      - cite: "explainer/cite/verifier.py:374-376"
+      - cite: "explainer/cite/verifier.py:377-379"
         evidence: ["failures = list( verify_source_state(storyboard.source, repo_root=root, ignore_paths=ignore_paths) )"]
-      - cite: "explainer/codegen/manim_codegen.py:358"
-        evidence: ['badge = f"verified @ {source.commit}" if source.commit else "verified"']
+      - cite: "explainer/storyboard/model.py:62"
+        evidence: ['return f"source tokens matched @ {self.commit}" if self.commit else "source tokens matched"']
     caption: "a pinned commit must be HEAD, on a clean tree unless allowed"
     narration: >
       A storyboard can also pin a commit for the badge to name.
@@ -141,7 +141,7 @@ beats:
             raise CitationGateError(failures)
         source = generate_scene(storyboard, ...)
       language: python
-      cite: "explainer/render/adapter.py:252-256"
+      cite: "explainer/render/adapter.py:253-257"
       evidence:
         - "failures = verify_storyboard(storyboard) if failures: raise CitationGateError(failures)"
         - "raise CitationGateError(failures) source = generate_scene(storyboard, scene_name=SCENE_NAME, lang=lang)"

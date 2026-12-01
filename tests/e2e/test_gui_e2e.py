@@ -12,12 +12,13 @@ import sys
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PyQt5.QtCore import QTimer
+    from PyQt5.QtCore import Qt, QTimer
     from PyQt5.QtTest import QTest
     from PyQt5.QtWidgets import QApplication
 
@@ -174,6 +175,54 @@ class GuiE2ETests(unittest.TestCase):
         self.assertIn("succeeded", view.status_label.text())
         expected = output_assertions.media_output_path(out, "demo.py", "DemoScene", "480p15")
         output_assertions.assert_nonempty_video(self, expected)
+        self.assertEqual(view.progress_bar.value(), view.progress_bar.maximum())
+        self.assertIn("Movie", view.scene_list.item(0).text())
+        with mock.patch(
+            "app.ui.controller.QDesktopServices.openUrl", return_value=True
+        ) as open_url:
+            view.open_result_button.click()
+        self.assertEqual(open_url.call_args.args[0].toLocalFile(), expected)
+
+    def test_shortcut_while_editing_never_launches_the_previous_folder(self):
+        view, controller = self._make()
+        a, b = self._tmp(), self._tmp()
+        fixtures.write_scene(a, "one.py", "Alpha")
+        fixtures.write_scene(b, "two.py", "Beta")
+        view.show()
+        view.activateWindow()
+        controller.on_input_chosen(a)
+        view.select_all_scenes()
+        view.set_output_folder(self._tmp())
+        view.input_edit.setFocus()
+        view.input_edit.selectAll()
+        QTest.keyClicks(view.input_edit, b)
+        QTest.keyClick(view.input_edit, Qt.Key_Return, Qt.ControlModifier)
+        QTest.qWait(25)
+        view.close()
+        self.assertEqual(self.created, [])
+        self.assertEqual(view.scene_list.item(0).text(), "Beta")
+        self.assertEqual(view.selected_scenes(), [])
+
+    def test_separate_renders_of_colliding_scenes_preserve_the_first_movie(self):
+        view, controller = self._make()
+        root = fixtures.duplicate_name_tree(self._tmp())
+        output = Path(self._tmp())
+        controller.on_input_chosen(root)
+        view.set_output_folder(str(output))
+        for row in range(2):
+            view.scene_list.clearSelection()
+            view.scene_list.item(row).setSelected(True)
+            view.primary_button.click()
+            self._pump_until(lambda: controller.state == "idle")
+            self.assertIn("succeeded", view.status_label.text())
+            if row == 0:
+                original = Path(view.scene_list.item(0).toolTip())
+                self.assertTrue(original.is_file())
+                original.write_bytes(b"previous deliverable")
+        latest = Path(view.scene_list.item(1).toolTip())
+        self.assertNotEqual(latest, original)
+        self.assertTrue(latest.is_file())
+        self.assertEqual(original.read_bytes(), b"previous deliverable")
 
     def test_cancel_mid_batch_reports_cancelled(self):
         view, controller = self._make()

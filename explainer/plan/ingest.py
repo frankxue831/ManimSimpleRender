@@ -3,7 +3,7 @@
 Every failure here happens BEFORE the LLM call, so a typo in --focus costs
 nothing. The commit is stamped from the target repo's real HEAD and a dirty
 tree is refused by default, because the rendered video shows a
-"verified @ <commit>" badge that must not overstate what was checked.
+"source tokens matched @ <commit>" badge that must not overstate what was checked.
 """
 
 import os
@@ -70,7 +70,10 @@ def _source_state(repo_root, allow_dirty, ignore_paths=()):
     # repo_dirty_lines is the same probe verify_source_state applies at write
     # time, so the two dirty checks can never disagree about what counts as
     # the planner's own mess versus a real uncommitted change.
-    lines = repo_dirty_lines(repo_root, ignore_paths)
+    try:
+        lines = repo_dirty_lines(repo_root, ignore_paths)
+    except OSError as exc:
+        raise IngestError(str(exc)) from exc
     dirty = bool(lines)
     if dirty and not allow_dirty:
         raise IngestError(

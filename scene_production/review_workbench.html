@@ -960,6 +960,11 @@
       if (!Number.isFinite(num) || num < 0) {
         return { ok: false, error: "must be a finite nonnegative number of seconds" };
       }
+      const role = reviewCase.target_role;
+      const duration = reviewCase.videos[role].duration_seconds ?? byId(`${role}-video`).duration;
+      if (Number.isFinite(duration) && num > duration) {
+        return { ok: false, error: `exceeds the target duration (${duration}s)` };
+      }
       return { ok: true, value: num };
     }
 
@@ -975,9 +980,9 @@
           if (entry.candidate_section && entry.candidate_section.trim()) {
             item.section = entry.candidate_section.trim();
           }
-          const parsedTime = parseOptionalTime(entry.candidate_time_input);
-          if (parsedTime.ok && parsedTime.value !== null) {
-            item.time_seconds = parsedTime.value;
+          const timeInput = entry.candidate_time_input.trim();
+          if (timeInput !== "") {
+            item.time_seconds = Number(timeInput);
           }
           result.push(item);
         }
@@ -1251,7 +1256,7 @@
           const targetRole = reviewCase.target_role;
           const video = byId(`${targetRole}-video`);
           video.pause();
-          const t = Number.isFinite(video.currentTime) ? Number(video.currentTime.toFixed(2)) : 0;
+          const t = Number.isFinite(video.currentTime) ? video.currentTime : 0;
           timeInput.value = String(t);
           st.candidate_time_input = timeInput.value;
           const seg = segmentAt(reviewCase.videos[targetRole]?.segments || [], t);
@@ -1388,7 +1393,7 @@
       const editor = byId("new-finding-editor");
       editor.hidden = false;
       byId("nf-id").value = nextFindingId();
-      byId("nf-time").value = typeof timeSeconds === "number" ? String(Number(timeSeconds.toFixed(2))) : "";
+      byId("nf-time").value = typeof timeSeconds === "number" ? String(timeSeconds) : "";
       byId("nf-section").value = section || "";
       byId("nf-observed").value = "";
       byId("nf-question").value = "";
@@ -1433,14 +1438,11 @@
         byId("nf-id").focus();
         return;
       }
-      let timeSeconds;
-      if (rawTime !== "") {
-        timeSeconds = Number(rawTime);
-        if (!Number.isFinite(timeSeconds) || timeSeconds < 0) {
-          showErr("Time must be a finite nonnegative number of seconds.");
-          byId("nf-time").focus();
-          return;
-        }
+      const parsedTime = parseOptionalTime(rawTime);
+      if (!parsedTime.ok) {
+        showErr(`Time ${parsedTime.error}.`);
+        byId("nf-time").focus();
+        return;
       }
       if (!observed) {
         showErr("Enter what you observed at this timestamp.");
@@ -1454,7 +1456,7 @@
       }
       const item = { id, observed, acceptance_question: question };
       if (section) item.section = section;
-      if (timeSeconds !== undefined) item.time_seconds = timeSeconds;
+      if (parsedTime.value !== null) item.time_seconds = parsedTime.value;
       newFindings.push(item);
       byId("new-finding-editor").hidden = true;
       renderNewFindings();
@@ -1503,18 +1505,15 @@
       }
       byId("scope-error").dataset.visible = "false";
 
-      for (const entry of priorState.values()) {
-        if (!entry.resolved) {
-          const parsedTime = parseOptionalTime(entry.candidate_time_input);
-          if (!parsedTime.ok) {
-            saveStatus(`Finding ${entry.finding.id} candidate time ${parsedTime.error}.`, true);
-            byId(`cand-time-${entry.finding.id}`)?.focus();
-            return;
-          }
-        }
-      }
       const findings = collectSubmissionFindings();
       for (const item of findings) {
+        const parsedTime = parseOptionalTime(item.time_seconds);
+        if (!parsedTime.ok) {
+          const correction = priorState.has(item.id) ? "" : " Remove the finding and add it again with a corrected time.";
+          saveStatus(`Finding ${item.id} time ${parsedTime.error}.${correction}`, true);
+          byId(`cand-time-${item.id}`)?.focus();
+          return;
+        }
         if (!item.observed || !item.acceptance_question) {
           saveStatus(`Finding ${item.id} requires non-empty observation and acceptance question.`, true);
           return;

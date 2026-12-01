@@ -35,6 +35,8 @@ from app.ui import sections, theme
 
 _SCENE_ROLE = Qt.UserRole
 _STATUS_ROLE = Qt.UserRole + 1  # per-scene JobOutcome after a render
+_ARTIFACT_ROLE = Qt.UserRole + 2
+_LABEL_ROLE = Qt.UserRole + 3
 _LOG_MAX_BLOCKS = 5000  # FIFO cap so a long, verbose render can't grow the log document unbounded
 _STATUS_COLORS = {
     "success": "#28a745",
@@ -51,6 +53,7 @@ class MainView(QMainWindow):
     browse_input_requested = pyqtSignal()
     browse_output_requested = pyqtSignal()
     input_path_edited = pyqtSignal()
+    input_path_changing = pyqtSignal(str)
     primary_button_clicked = pyqtSignal()
     check_env_requested = pyqtSignal()
     engine_changed = pyqtSignal(int)
@@ -58,6 +61,7 @@ class MainView(QMainWindow):
     copy_command_requested = pyqtSignal()
     rerun_failed_requested = pyqtSignal()
     open_output_requested = pyqtSignal()
+    open_artifact_requested = pyqtSignal(str)
     save_log_requested = pyqtSignal()
     close_requested = pyqtSignal(object)
 
@@ -74,7 +78,8 @@ class MainView(QMainWindow):
 
         self.input_edit = QLineEdit()
         self.input_edit.setPlaceholderText("Folder containing your Manim .py scenes")
-        self.input_edit.editingFinished.connect(self.input_path_edited.emit)
+        self.input_edit.textEdited.connect(self.input_path_changing)
+        self.input_edit.editingFinished.connect(self.input_path_edited)
         self.input_browse = QPushButton("&Browse")
         self.input_browse.clicked.connect(self.browse_input_requested.emit)
         root.addWidget(sections.labeled_row("&Input folder:", self.input_edit, self.input_browse))
@@ -110,11 +115,21 @@ class MainView(QMainWindow):
         self.select_all_button.clicked.connect(self.select_all_requested.emit)
         self.copy_command_button = QPushButton("&Copy Command")
         self.copy_command_button.clicked.connect(self.copy_command_requested.emit)
+        self.open_result_button = QPushButton("Open Res&ult")
+        self.open_result_button.setEnabled(False)
+        self.open_result_button.clicked.connect(self._open_selected_artifact)
         root.addWidget(
-            sections.labeled_row("Sc&enes:", self.select_all_button, self.copy_command_button)
+            sections.labeled_row(
+                "Sc&enes:",
+                self.select_all_button,
+                self.copy_command_button,
+                self.open_result_button,
+            )
         )
         self.scene_list = QListWidget()
         self.scene_list.setSelectionMode(QAbstractItemView.MultiSelection)
+        self.scene_list.itemSelectionChanged.connect(self._update_open_result)
+        self.scene_list.itemActivated.connect(self._open_item_artifact)
         root.addWidget(self.scene_list)
 
         self.check_env_button = QPushButton("Check &Environment")
@@ -345,7 +360,7 @@ class MainView(QMainWindow):
             scene = item.data(_SCENE_ROLE)
             item.setSelected((scene.file_path, scene.scene_class) in keys)
 
-    def mark_scene_result(self, file_path, scene_class, outcome, return_code=None):
+    def mark_scene_result(self, file_path, scene_class, outcome, return_code=None, artifact=None):
         """Decorate the matching scene row with its render outcome (color + tooltip).
 
         For a failed row the tooltip carries the exit code so a multi-failure batch is
@@ -354,14 +369,38 @@ class MainView(QMainWindow):
         if item is None:
             return
         item.setData(_STATUS_ROLE, outcome)
+        item.setData(_ARTIFACT_ROLE, artifact)
         key = getattr(outcome, "value", str(outcome))
         tooltip = key
+        label = key
+        if key == "success":
+            label = "Output not identified"
+            if artifact:
+                suffix = os.path.splitext(artifact)[1].lower()
+                label = {".png": "Still image", ".gif": "GIF animation"}.get(suffix, "Movie")
+                tooltip = artifact
         if key in _FAILED_STATUS_VALUES and isinstance(return_code, int) and return_code != 0:
             tooltip = f"{key} (exit {return_code})"
+        item.setText(f"{item.data(_LABEL_ROLE)} - {label}")
         item.setToolTip(tooltip)
         color = _STATUS_COLORS.get(key)
         if color:
             item.setForeground(QBrush(QColor(color)))
+        self._update_open_result()
+
+    def _update_open_result(self):
+        items = self.scene_list.selectedItems()
+        self.open_result_button.setEnabled(len(items) == 1 and bool(items[0].data(_ARTIFACT_ROLE)))
+
+    def _open_selected_artifact(self):
+        items = self.scene_list.selectedItems()
+        if len(items) == 1:
+            self._open_item_artifact(items[0])
+
+    def _open_item_artifact(self, item):
+        path = item.data(_ARTIFACT_ROLE)
+        if path:
+            self.open_artifact_requested.emit(path)
 
     def scene_status(self, file_path, scene_class):
         """Return the stored JobOutcome for a scene row, or None if unmarked."""
@@ -373,8 +412,11 @@ class MainView(QMainWindow):
         for row in range(self.scene_list.count()):
             item = self.scene_list.item(row)
             item.setData(_STATUS_ROLE, None)
+            item.setData(_ARTIFACT_ROLE, None)
+            item.setText(item.data(_LABEL_ROLE))
             item.setToolTip("")
             item.setForeground(QBrush())
+        self._update_open_result()
 
     def _scene_item(self, file_path, scene_class):
         for row in range(self.scene_list.count()):
@@ -397,6 +439,7 @@ class MainView(QMainWindow):
             # show the location for duplicates AND for any scene found in a subdir
             if counts[scene.scene_class] > 1 or in_subdir:
                 item.setText(f"{scene.scene_class}  ({location})")
+            item.setData(_LABEL_ROLE, item.text())
 
     def set_resolution_index(self, index):
         if 0 <= index < self.resolution_combo.count():

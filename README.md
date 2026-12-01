@@ -15,7 +15,8 @@ animated Manim video, and refuses to render if a citation no longer matches the 
 
 Before anything is rendered, a citation gate checks that the cited source lines still contain the
 evidence the storyboard declares for them (as whole words, with some on the first and the last
-cited line), and stops the render if any do not. The gate checks citations, not narration.
+cited line), and stops the render if any do not. The on-screen “source tokens matched” badge
+describes that check. The displayed teaching snippet and narration still need editorial review.
 
 ![Animated plot: a green token budget starts at a floor of 5, rises with lines cited, and levels off at 24, above a simplified two-line version of the code that computes it](assets/evidence-budget.gif)
 
@@ -46,8 +47,9 @@ pip install -e ".[verify]"
 explainer verify examples/evidence-budget.story.yaml
 ```
 
-`verify` runs the citation gate, then checks that the code generator accepts the storyboard; it
-only reads files, does not render or call TTS, and needs no network.
+`verify` groups the displayed content and narration by beat and lists the exact evidence tokens
+matched at each source location for editorial review. It then checks that the code generator
+accepts the storyboard. This check runs offline.
 
 To render video, first install Manim's system prerequisites (cairo/pango headers, ffmpeg, and
 LaTeX), which `pip` does not install. Without the cairo headers, `pip install` fails while
@@ -84,14 +86,25 @@ Manim system prerequisites listed in the [Quick start](#quick-start).
 ### Explainer (`explainer/`)
 
 The `explainer` command (equivalent: `python -m explainer.cli`) has `verify` and `render` (see
-[Quick start](#quick-start); `render` takes `--quality ql|qm|qh|qp|qk|1080p`) and `plan`, which
+[Quick start](#quick-start); `render` takes presets such as `--quality qh`, heights such as
+`--quality 1080p`, and explicit rates such as `--quality 1080p30`) and `plan`, which
 drafts a storyboard from real code with an LLM. It shares the Qt-free render core with the GUI;
 see `docs/adr/0001-render-core-boundary.md` for that boundary.
 
 ```bash
-explainer plan --repo . --focus PATH[:START-END] --topic "what to explain" -o draft.story.yaml \
+explainer plan --repo . --focus PATH[:START-END] --topic "what to explain" -o ../explainer-output/draft.story.yaml \
   [--provider grok|anthropic] [--beats 4] [--revisions 1] [--dry-run]
 ```
+
+Keep drafts and videos outside the cited Git checkout, or in a Git-ignored output directory.
+A new untracked draft in a clean, pinned checkout otherwise makes the next verification or
+render fail the dirty-tree check. `allow_dirty` accepts a YAML boolean. When it is true,
+the badge identifies evidence checked in the working tree.
+
+By default the renderer uses `theme.resolution`, including an explicit FPS suffix.
+A CLI quality override replaces that setting. A preset or a height without an FPS suffix
+uses Manim's preset rate. An explicit FPS must be an integer from 1 through 240.
+`meta.target_runtime_s` is an optional nonnegative integer hint. Narration controls playback duration.
 
 `--focus` is repeatable. `--dry-run` prints the prompt and exits without calling a model.
 Run `explainer plan --help` for the remaining options (`--model`, `--effort`, `--max-tokens`,
@@ -134,7 +147,10 @@ per-scene results.
 - **Resolution + engine selection** (`-ql`/`-qm`/`-qh`/`-qk`; cairo or OpenGL).
 - Remembers your last folders, resolution, and engine (via `QSettings`).
 - Rerun failed scenes or resume cancelled work; copy selected Manim commands.
-- Open the output folder and export the full persisted batch log. During rendering,
+- Select a finished scene and use **Open Result** to open its movie or still image.
+  The row reports when the standard Manim output could not be identified.
+  **Open** beside the output folder opens the current batch directory.
+  Export the full persisted batch log. During rendering,
   exports are marked incomplete snapshots; persistence failures are reported.
 - Dark theme.
 
@@ -180,6 +196,12 @@ Then in the window:
 2. Select one or more **scenes**, a **resolution**, and a **render engine**.
 3. Click **Start Render**. Progress, logs, and per-scene results appear live; **Cancel** stops
    an in-flight batch.
+
+An empty output folder holds the first batch directly. Rendering into an occupied
+folder creates a fresh `render-…` subfolder for each batch, so rerendering a scene
+keeps its earlier output. Each batch uses Manim's usual layout inside its directory.
+**Copy Command** chooses a new destination when the displayed folder is occupied.
+Reusing the same copied shell command invokes Manim directly with that same destination.
 
 > Note: rendering executes the selected Python files via Manim. Only point the app at scripts
 > you trust.

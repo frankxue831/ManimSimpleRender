@@ -64,6 +64,12 @@ python -m scene_production.review_workbench /path/to/msr-real-video-20261112 \
   stay linked to `baseline.review` (or `--previous-review` in draft mode) rather
   than chaining intermediate session drafts, while updating **Latest saved
   assessment** live.
+- Finding timestamps are optional. For a new assessment, the workbench checks
+  them against the target video's measured duration in its render receipt,
+  including both zero and the endpoint. Older receipts fall back to the end of
+  the retained timeline. For a legacy case without either value, the browser
+  checks the duration once video metadata loads. An earlier review can still
+  be opened and its timestamps corrected for the current video.
 - Inspect any saved record with the editorial CLI:
 
 ```sh

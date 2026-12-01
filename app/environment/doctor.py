@@ -157,12 +157,20 @@ def check_environment(
     run=_default_run,
     timeout=_VERSION_TIMEOUT,
     frozen=None,
+    *,
+    manim_timeout=None,
 ):
     """Run every preflight check and return an :class:`EnvironmentReport`."""
     return EnvironmentReport(
         [
             check_python(frozen=frozen),
-            check_manim(find_spec=find_spec, which=which, frozen=frozen, run=run, timeout=timeout),
+            check_manim(
+                find_spec=find_spec,
+                which=which,
+                frozen=frozen,
+                run=run,
+                timeout=timeout if manim_timeout is None else manim_timeout,
+            ),
             check_ffmpeg(which=which, run=run, timeout=timeout),
             check_latex(which=which, run=run, timeout=timeout),
         ]

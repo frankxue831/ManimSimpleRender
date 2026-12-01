@@ -80,7 +80,8 @@ steps in the project record.
 `manim --version`, `ffmpeg` and `ffprobe`, plus optional `latex`/`dvisvgm` with
 `--require-latex`; `render_smoke_test: not_run`), and the basic control scene
 omits frame tracing, LaTeX, custom fonts and audio. If you plan to run traced
-silent revision audits in Step 5, verify `manim==0.22.1` now ([observed frame
+silent revision audits in Step 5, run `python -m app.environment --json --require-frame-tracing`
+to check the required version in the isolated render interpreter ([observed frame
 evidence](scene-revision.md#optional-observed-frame-evidence)). Review all
 Python before executing it; MSR runs scene code with caller privileges, not
 inside a sandbox.

@@ -406,7 +406,7 @@ def _storyboard_for(repo_root, commit="", allow_dirty=False):
 
 @unittest.skipUnless(shutil.which("git"), "git not installed")
 class SourceStateTests(unittest.TestCase):
-    """The 'verified @ commit' badge must not overstate: when meta.source.commit
+    """The 'source tokens matched @ commit' badge must not overstate: when meta.source.commit
     is set, the repo's actual HEAD must match it, and a dirty tree fails unless
     allow_dirty. With no commit claimed, git is never consulted (back-compat,
     and hermetic temp-dir tests keep working)."""
@@ -442,6 +442,15 @@ class SourceStateTests(unittest.TestCase):
     def test_matching_commit_and_clean_tree_passes(self):
         root, head = self._git_repo()
         self.assertEqual(verify_storyboard(_storyboard_for(root, commit=head[:7])), [])
+
+    def test_status_failure_cannot_substantiate_a_clean_pin(self):
+        root, head = self._git_repo()
+        head_ok = subprocess.CompletedProcess(["git"], 0, head, "")
+        status_error = subprocess.CompletedProcess(["git"], 1, "", "cannot read index")
+        with mock.patch("explainer.cite.verifier.run_git", side_effect=[head_ok, status_error]):
+            failures = verify_storyboard(_storyboard_for(root, commit=head))
+        self.assertEqual([failure.reason for failure in failures], ["git_unavailable"])
+        self.assertIn("cannot read index", str(failures[0]))
 
     def test_commit_mismatch_fails(self):
         root, _ = self._git_repo()

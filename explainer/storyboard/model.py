@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 
 import yaml
 
+from app.render.frame_rate import parse_fps
+from app.render.quality import quality_flag_for_height
 from explainer.storyboard.cites import is_vacuous_token, parse_cite
 from explainer.storyboard.diagram_layout import (
     ANCHORS,
@@ -52,6 +54,12 @@ class Source:
     repo_url: str = ""
     commit: str = ""
     allow_dirty: bool = False
+
+    @property
+    def citation_badge(self):
+        if self.allow_dirty:
+            return "source tokens matched in working tree"
+        return f"source tokens matched @ {self.commit}" if self.commit else "source tokens matched"
 
 
 @dataclass(frozen=True)
@@ -144,14 +152,14 @@ def _reject_unknown(data, allowed, beat_id, where):
 def _require_evidence(cite, evidence, beat_id, where):
     if cite and not evidence:
         raise StoryboardError(
-            f"beat {beat_id!r}: {where} has a cite but no evidence -- a 'verified' "
+            f"beat {beat_id!r}: {where} has a cite but no evidence -- a 'source tokens matched' "
             f"badge must prove something"
         )
     vacuous = [token for token in evidence if is_vacuous_token(token)]
     if vacuous:
         raise StoryboardError(
             f"beat {beat_id!r}: {where} evidence {vacuous!r} can match without any "
-            f"source text -- a 'verified' badge must prove something"
+            f"source text -- a 'source tokens matched' badge must prove something"
         )
 
 
@@ -288,7 +296,7 @@ def load_storyboard(path) -> Storyboard:
         source=_parse_source(meta.get("source") or {}, base_dir),
         theme=_parse_theme(raw.get("theme") or {}),
         beats=tuple(_parse_beat(b, i) for i, b in enumerate(beats_raw)),
-        target_runtime_s=int(meta.get("target_runtime_s", 0) or 0),
+        target_runtime_s=_parse_runtime(meta.get("target_runtime_s", 0)),
         voice=voice,
     )
 
@@ -303,18 +311,55 @@ def _parse_source(data, base_dir="") -> Source:
     # relative path would otherwise resolve against CWD and break off the repo root).
     if base_dir and not os.path.isabs(repo_root):
         repo_root = os.path.normpath(os.path.join(base_dir, repo_root))
+    allow_dirty = data.get("allow_dirty", False)
+    if type(allow_dirty) is not bool:
+        raise StoryboardError("meta.source.allow_dirty must be a YAML boolean (true or false)")
     return Source(
         repo_root=repo_root,
         repo_url=data.get("repo_url", "") or "",
         commit=str(data.get("commit", "") or "").strip(),
-        allow_dirty=bool(data.get("allow_dirty", False)),
+        allow_dirty=allow_dirty,
     )
 
 
+def _parse_runtime(value):
+    message = "meta.target_runtime_s must be a nonnegative integer"
+    if type(value) not in (int, str):
+        raise StoryboardError(message)
+    try:
+        seconds = int(value)
+    except ValueError as exc:
+        raise StoryboardError(message) from exc
+    if seconds < 0:
+        raise StoryboardError(message)
+    return seconds
+
+
+def resolution_settings(resolution, fallback="-qm"):
+    """Return the preset and optional explicit rate from a height such as 1080p30."""
+    height, _, rate = str(resolution or "").strip().partition("p")
+    if not height.isascii() or not height.isdecimal() or len(height) > 4:
+        return fallback, None
+    quality = quality_flag_for_height(int(height), fallback=None)
+    if quality is None:
+        return fallback, None
+    if not rate:
+        return quality, None
+    try:
+        if not rate.isascii() or not rate.isdecimal():
+            raise ValueError
+        fps = parse_fps(rate)
+    except ValueError as exc:
+        raise StoryboardError("resolution frame rate must be an integer in [1, 240]") from exc
+    return quality, fps
+
+
 def _parse_theme(data) -> Theme:
+    resolution = data.get("resolution", "1080p30")
+    resolution_settings(resolution)
     return Theme(
         syntax_style=data.get("syntax_style", "monokai"),
-        resolution=data.get("resolution", "1080p30"),
+        resolution=resolution,
         accent_confirmed=data.get("accent_confirmed", "#3FB950"),
         accent_contradicted=data.get("accent_contradicted", "#F85149"),
         background=data.get("background", ""),

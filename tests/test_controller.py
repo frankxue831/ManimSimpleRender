@@ -1672,7 +1672,7 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(os.path.isabs(view.input_folder()))  # field reflects the absolute path
 
     def test_cancel_finalizes_progress_bar(self):
-        # BL-22: after a mid-batch cancel the bar must not stay stranded below 100%.
+        # Keep the actual terminal count once the busy cancellation state ends.
         view, controller, created = self._make()
         self._ready_view(view, controller)
         controller.on_primary_clicked()
@@ -1684,8 +1684,8 @@ class ControllerTests(unittest.TestCase):
         summary.add(JobOutcome.CANCELLED)
         summary.add(JobOutcome.CANCELLED)
         self._finish_worker(created[0], summary)
-        self.assertEqual(view.progress_bar.value(), 0)  # finalized, not frozen at 1/3
-        self.assertEqual(view.progress_bar.maximum(), 1)
+        self.assertEqual(view.progress_bar.value(), 1)
+        self.assertEqual(view.progress_bar.maximum(), 3)
 
     def test_cancelling_shows_busy_state_and_disables_button(self):
         # BL-24: while cancelling, show a busy indicator and a disabled "Cancelling..."
