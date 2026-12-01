@@ -8,10 +8,13 @@ load_storyboard, and the real citation gate.
 import copy
 import io
 import os
+from pathlib import Path
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
+
+import yaml
 
 from explainer.cli import main
 from explainer.plan.client import FakeClient
@@ -66,7 +69,7 @@ PAYLOAD = {
 }
 
 
-def _plan(root, out, payload=PAYLOAD, focus="decay.py"):
+def _plan(root, out, payload=PAYLOAD, focus="decay.py", stdout=None):
     """Run `explainer plan` on a FakeClient; return ``(exit code, stderr)``."""
     argv = [
         "plan",
@@ -80,7 +83,7 @@ def _plan(root, out, payload=PAYLOAD, focus="decay.py"):
         out,
     ]
     err = io.StringIO()
-    with redirect_stdout(io.StringIO()), redirect_stderr(err):
+    with redirect_stdout(stdout if stdout is not None else io.StringIO()), redirect_stderr(err):
         with (
             patch("explainer.cli.AnthropicClient", return_value=FakeClient(payload)),
             patch("explainer.cli.GrokCliClient", return_value=FakeClient(payload)),
@@ -104,12 +107,24 @@ def _verify(out):
 
 
 class PlannerEndToEndTests(unittest.TestCase):
-    def test_generated_storyboard_passes_the_real_citation_gate(self):
+    def test_external_project_output_passes_verify_and_the_render_gate(self):
         root = _repo()
         with tempfile.TemporaryDirectory() as directory:
             out = os.path.join(directory, "s.story.yaml")
             self.assertEqual(_plan_into(root, out), 0)
             self.assertEqual(_verify(out), 0)
+            board = load_storyboard(out)
+            self.assertTrue(board.source.commit)
+            self.assertFalse(board.source.allow_dirty)
+            # Stop at the media stack preflight, after the real render path has
+            # checked the same source pin and generated the scene.
+            with (
+                patch("explainer.render.adapter.manim_available", return_value=False) as preflight,
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(main(["render", out, "-o", os.path.join(directory, "out.mp4")]), 4)
+                preflight.assert_called_once_with()
 
     def test_a_cite_with_blank_edge_lines_is_narrowed_and_still_passes(self):
         # A model cites whole blocks, blank lines around them included. The
@@ -287,21 +302,27 @@ class PlanOutputInsideTheCitedRepoTests(unittest.TestCase):
     """
 
     def test_clean_repo_with_output_inside_it_succeeds(self):
-        # Scope note: this only pins what F1 asks for -- the run itself must
-        # succeed and must not leave scratch files behind. It deliberately
-        # does NOT assert that a later, separate `explainer verify` also
-        # stays green: writing story.yaml INTO the repo makes it genuinely
-        # untracked, and that real (if mundane) change is exactly the kind of
-        # dirt the gate exists to catch on a later, independent check -- only
-        # the planner's OWN in-flight .staging/.rejected are exempt.
         root = _repo()
         out = os.path.join(root, "story.yaml")
-        self.assertEqual(_plan_into(root, out), 0)
+        stdout = io.StringIO()
+        code, stderr = _plan(root, out, stdout=stdout)
+        self.assertEqual(code, 0)
+        self.assertNotIn("next: explainer render", stdout.getvalue())
+        self.assertIn("move it outside the checkout", stderr)
+        self.assertIn("meta.source.repo_root", stderr)
+        self.assertIn(root, stderr)
+        self.assertEqual(_verify(out), 3)
         self.assertTrue(os.path.exists(out))
         self.assertFalse(os.path.exists(out + ".staging"))
         self.assertFalse(os.path.exists(out + ".rejected"))
         storyboard = load_storyboard(out)
         self.assertFalse(storyboard.source.allow_dirty)
+        with tempfile.TemporaryDirectory() as workspace:
+            moved = Path(out).replace(Path(workspace) / "story.yaml")
+            document = yaml.safe_load(moved.read_text(encoding="utf-8"))
+            document["meta"]["source"]["repo_root"] = root
+            moved.write_text(yaml.safe_dump(document), encoding="utf-8")
+            self.assertEqual(_verify(str(moved)), 0)
 
     def test_genuine_uncommitted_edit_is_still_caught(self):
         root = _repo()

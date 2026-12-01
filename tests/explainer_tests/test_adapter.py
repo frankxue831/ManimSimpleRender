@@ -254,6 +254,8 @@ class AdapterOrchestrationTests(unittest.TestCase):
         try:
             render_storyboard(EXAMPLE, self.output, on_log=self.logs.append)  # quality omitted
             self.assertIn("-qh", _FakeRunner.last["command"])  # theme 1080p30 -> -qh
+            command = _FakeRunner.last["command"]
+            self.assertEqual(command[command.index("--fps") + 1], "30")
             self.assertIn(REPO_ROOT, _FakeRunner.last["env"]["PYTHONPATH"])  # repo on child path
             self.assertNotIn("PYTHONPATH", os.environ)  # restored to "unset"
         finally:

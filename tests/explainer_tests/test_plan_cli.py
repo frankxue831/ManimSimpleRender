@@ -174,7 +174,7 @@ class PlanExitCodeTests(unittest.TestCase):
     # -- F1: a leftover ".rejected" from a failed run inside the cited repo
     # must not itself force every subsequent retry into needing
     # --allow-dirty (which would silently record allow_dirty: true on an
-    # otherwise-clean tree, defeating the "verified @ commit" badge).
+    # otherwise-clean tree, defeating the "source tokens matched @ commit" badge).
 
     def test_a_leftover_rejected_file_does_not_block_a_retry_in_the_same_repo(self):
         root = _repo()

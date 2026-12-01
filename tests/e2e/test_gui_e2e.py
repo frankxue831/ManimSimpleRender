@@ -7,17 +7,21 @@ QTest.qWait (no pytest-qt dependency). Needs PyQt5; skips on the Qt-free CI job.
 Run: QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest tests.e2e.test_gui_e2e
 """
 
+import hashlib
 import os
+import shlex
+import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PyQt5.QtCore import QTimer
+    from PyQt5.QtCore import Qt, QTimer
     from PyQt5.QtTest import QTest
     from PyQt5.QtWidgets import QApplication
 
@@ -28,6 +32,7 @@ except ImportError:
 if _HAS_QT:
     from app.config.loader import load_config
     from app.environment.models import CheckStatus, EnvironmentCheck, EnvironmentReport
+    from app.render.aggregation import JobOutcome
     from app.render.worker import RenderWorker
     from app.scenes.discovery import discover_scene_result
     from app.ui.controller import RenderController
@@ -93,6 +98,38 @@ class GuiE2ETests(unittest.TestCase):
         controller.on_input_chosen(root)
         self.assertEqual(view.scene_list.count(), 2)
         self.assertIn("scene", view.status_label.text().lower())
+
+    def test_delayed_copies_preserve_the_newer_gui_render_and_each_other(self):
+        view, controller = self._make()
+        root, out = self._tmp(), Path(self._tmp()) / "empty output"
+        out.mkdir()
+        fixtures.write_scene(root, "demo.py", "DemoScene")
+        controller.on_input_chosen(root)
+        view.select_all_scenes()
+        view.set_output_folder(str(out))
+
+        commands = []
+        with mock.patch("app.render.command_builder.manim_base_command", return_value=FAKE_MANIM):
+            for _ in range(2):
+                view.copy_command_button.click()
+                commands.append(QApplication.clipboard().text())
+        self.assertEqual(list(out.iterdir()), [])
+        view.primary_button.click()
+        self._pump_until(lambda: controller.state == "idle")
+        gui_movie = Path(view.scene_list.item(0).toolTip())
+        self.assertTrue(gui_movie.is_file(), view.log_text())
+        hashes = {gui_movie: hashlib.sha256(gui_movie.read_bytes()).digest()}
+
+        for command in commands:
+            argv = command if os.name == "nt" else shlex.split(command)
+            subprocess.run(argv, check=True, capture_output=True, timeout=15)
+            current = {
+                movie: hashlib.sha256(movie.read_bytes()).digest()
+                for movie in out.rglob("DemoScene.mp4")
+            }
+            self.assertEqual(len(current), len(hashes) + 1)
+            self.assertTrue(hashes.items() <= current.items())
+            hashes = current
 
     def test_mixed_discovery_issues_keep_valid_scene_but_block_start(self):
         root = fixtures.mixed_tree(self._tmp())
@@ -174,6 +211,95 @@ class GuiE2ETests(unittest.TestCase):
         self.assertIn("succeeded", view.status_label.text())
         expected = output_assertions.media_output_path(out, "demo.py", "DemoScene", "480p15")
         output_assertions.assert_nonempty_video(self, expected)
+        self.assertEqual(view.progress_bar.value(), view.progress_bar.maximum())
+        self.assertIn("Movie", view.scene_list.item(0).text())
+        with mock.patch(
+            "app.ui.controller.QDesktopServices.openUrl", return_value=True
+        ) as open_url:
+            view.open_result_button.click()
+        self.assertEqual(open_url.call_args.args[0].toLocalFile(), expected)
+
+    def test_rerun_failed_keeps_both_movies_openable_then_fresh_start_resets_rows(self):
+        view, controller = self._make()
+        root = self._tmp()
+        alpha = (fixtures.write_scene(root, "a.py", "Alpha"), "Alpha")
+        beta = (fixtures.write_scene(root, "b.py", "Beta"), "Beta")
+        output = Path(self._tmp())
+        controller.on_input_chosen(root)
+        view.set_output_folder(str(output))
+        view.select_all_scenes()
+        with mock.patch.dict(os.environ, {"FAKE_MANIM_MODE_MAP": "Alpha=success,Beta=fail"}):
+            view.primary_button.click()
+            self._pump_until(lambda: controller.state == "idle")
+        self.assertEqual(view.scene_status(*beta), JobOutcome.FAILED)
+        (original,) = output.rglob("Alpha.mp4")
+
+        with mock.patch.dict(os.environ, {"FAKE_MANIM_MODE_MAP": "Alpha=success,Beta=success"}):
+            view.rerun_button.click()
+            self._pump_until(lambda: controller.state == "idle")
+        self.assertIn("1 succeeded, 0 failed", view.status_label.text())
+        self.assertEqual(list(output.rglob("Alpha.mp4")), [original])
+        (retried,) = output.rglob("Beta.mp4")
+        for key, movie in ((alpha, original), (beta, retried)):
+            self.assertEqual(view.scene_status(*key), JobOutcome.SUCCESS)
+            view.select_only({key})
+            self.assertTrue(view.open_result_button.isEnabled())
+            with mock.patch(
+                "app.ui.controller.QDesktopServices.openUrl", return_value=True
+            ) as open_url:
+                view.open_result_button.click()
+            open_url.assert_called_once()
+            self.assertEqual(Path(open_url.call_args.args[0].toLocalFile()), movie)
+
+        # Start Render with only Beta selected still resets every previous result.
+        view.primary_button.click()
+        initial_status = [view.scene_status(*key) for key in (alpha, beta)]
+        open_enabled = view.open_result_button.isEnabled()
+        self._pump_until(lambda: controller.state == "idle")
+        self.assertEqual(initial_status, [None, None])
+        self.assertFalse(open_enabled)
+        self.assertIsNone(view.scene_status(*alpha))
+
+    def test_shortcut_while_editing_never_launches_the_previous_folder(self):
+        view, controller = self._make()
+        a, b = self._tmp(), self._tmp()
+        fixtures.write_scene(a, "one.py", "Alpha")
+        fixtures.write_scene(b, "two.py", "Beta")
+        view.show()
+        view.activateWindow()
+        controller.on_input_chosen(a)
+        view.select_all_scenes()
+        view.set_output_folder(self._tmp())
+        view.input_edit.setFocus()
+        view.input_edit.selectAll()
+        QTest.keyClicks(view.input_edit, b)
+        QTest.keyClick(view.input_edit, Qt.Key_Return, Qt.ControlModifier)
+        QTest.qWait(25)
+        view.close()
+        self.assertEqual(self.created, [])
+        self.assertEqual(view.scene_list.item(0).text(), "Beta")
+        self.assertEqual(view.selected_scenes(), [])
+
+    def test_separate_renders_of_colliding_scenes_preserve_the_first_movie(self):
+        view, controller = self._make()
+        root = fixtures.duplicate_name_tree(self._tmp())
+        output = Path(self._tmp())
+        controller.on_input_chosen(root)
+        view.set_output_folder(str(output))
+        for row in range(2):
+            view.scene_list.clearSelection()
+            view.scene_list.item(row).setSelected(True)
+            view.primary_button.click()
+            self._pump_until(lambda: controller.state == "idle")
+            self.assertIn("succeeded", view.status_label.text())
+            if row == 0:
+                original = Path(view.scene_list.item(0).toolTip())
+                self.assertTrue(original.is_file())
+                original.write_bytes(b"previous deliverable")
+        latest = Path(view.scene_list.item(1).toolTip())
+        self.assertNotEqual(latest, original)
+        self.assertTrue(latest.is_file())
+        self.assertEqual(original.read_bytes(), b"previous deliverable")
 
     def test_cancel_mid_batch_reports_cancelled(self):
         view, controller = self._make()

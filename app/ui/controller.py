@@ -19,6 +19,8 @@ from PyQt5 import sip
 
 from app.environment.doctor import check_environment
 from app.render.command_builder import build_command, display_command
+from app.render.aggregation import JobOutcome
+from app.render.gui_output import copied_batch_directory, reserve_batch_directory, scene_artifacts
 from app.render.jobs import build_jobs, media_output_collisions
 from app.render.runner import DEFAULT_SUPERVISION_CLEANUP_TIMEOUT
 from app.render.worker import RenderWorker
@@ -62,6 +64,8 @@ class RenderController(QObject):
         self._submit = submit or _default_task_submit
         self._settings = settings
         self._worker = None
+        self._batch_directory = None
+        self._output_root = None
         self._render_log_path = None
         self._render_log_warning = None
         self._render_diagnostics_warning = None
@@ -69,6 +73,7 @@ class RenderController(QObject):
         self._state = "idle"
         self._discovery_seq = 0  # bumped per request; only the latest result is applied
         self._discovery_pending = False
+        self._discovery_folder = ""
         self._discovery_issues = ()  # (relative_path, detail) per skipped file
         self._discovery_unreadable = ()  # (relative_path, error) per unlistable dir
         self._discovery_scan_error = None  # set when the folder scan itself failed
@@ -88,6 +93,7 @@ class RenderController(QObject):
         view.browse_input_requested.connect(self._on_browse_input)
         view.browse_output_requested.connect(self._on_browse_output)
         view.input_path_edited.connect(self._on_input_path_edited)
+        view.input_path_changing.connect(self._on_input_text_changed)
         view.primary_button_clicked.connect(self.on_primary_clicked)
         view.check_env_requested.connect(self._on_check_environment)
         view.engine_changed.connect(self._on_engine_changed)
@@ -95,6 +101,7 @@ class RenderController(QObject):
         view.copy_command_requested.connect(self._on_copy_command)
         view.rerun_failed_requested.connect(self._on_rerun_failed)
         view.open_output_requested.connect(self._on_open_output)
+        view.open_artifact_requested.connect(self._on_open_artifact)
         view.save_log_requested.connect(self._on_save_log)
         view.close_requested.connect(self.on_close_requested)
 
@@ -116,9 +123,11 @@ class RenderController(QObject):
         else:
             self.start_render()
 
-    def start_render(self):
+    def start_render(self, *, retry=False):
         if self._state != "idle":
             return  # self-enforcing for all callers (re-entrancy guard, BL-23)
+        if self._refresh_changed_input():
+            return
         blocked = self._discovery_block_reason()
         if blocked:
             self._view.set_status(blocked, level="error")
@@ -185,7 +194,7 @@ class RenderController(QObject):
             return
 
         try:
-            os.makedirs(output_folder, exist_ok=True)  # create-if-missing (validated non-empty)
+            batch_directory = reserve_batch_directory(output_folder)
         except OSError as exc:
             self._view.set_status(f"Cannot create output folder: {exc}", level="error")
             self._state = "idle"
@@ -195,12 +204,18 @@ class RenderController(QObject):
         engine_flag = self._config.engines[engine_index].renderer_flag
 
         self._save_settings()
+        self._output_root = output_folder
+        self._batch_directory = batch_directory
         self._view.clear_log()
+        self._view.append_log(f"Batch output: {batch_directory}")
         self._render_log_path = None
         self._render_log_warning = None
         self._render_diagnostics_warning = None
         self._view.reset_progress()
-        self._view.clear_scene_results()
+        # A retry continues the batch. Replace each retried row's previous
+        # outcome when its worker result arrives, leaving other movies openable.
+        if not retry:
+            self._view.clear_scene_results()
         self._view.set_controls_enabled(False)
         self._view.set_rerun_enabled(False)  # can't rerun mid-render; re-evaluated on finish
         self._view.set_button_mode("cancel")
@@ -208,7 +223,7 @@ class RenderController(QObject):
         self._pending_summary = None
 
         try:
-            worker = self._worker_factory(jobs, resolution_flag, engine_flag, output_folder)
+            worker = self._worker_factory(jobs, resolution_flag, engine_flag, batch_directory)
             # Parent the worker so Qt owns its lifetime: clearing the Python ref in
             # _on_thread_finished cannot destroy a still-running QThread ("QThread:
             # Destroyed while thread is still running"). finished (emitted AFTER
@@ -243,7 +258,15 @@ class RenderController(QObject):
             self._worker.request_cancel()
 
     def _on_job_result(self, job, outcome, return_code):
-        self._view.mark_scene_result(job.file_path, job.scene_class, outcome, return_code)
+        artifact = None
+        if outcome == JobOutcome.SUCCESS and self._batch_directory:
+            try:
+                paths = scene_artifacts(self._batch_directory, job)
+                if len(paths) == 1:
+                    artifact = str(paths[0])
+            except OSError as exc:
+                self._view.append_log(f"Cannot inspect output for {job.scene_class}: {exc}")
+        self._view.mark_scene_result(job.file_path, job.scene_class, outcome, return_code, artifact)
 
     def _on_summary(self, summary):
         self._pending_summary = summary
@@ -257,6 +280,8 @@ class RenderController(QObject):
         # Style terminal failures red; a user-initiated cancel is not an error.
         level = "error" if (summary.failed or summary.manim_not_found) else ""
         message = summary.terminal_message()
+        if self._batch_directory and self._batch_directory != self._output_root:
+            message += f". Batch folder: {self._batch_directory}"
         if self._render_log_warning:
             message += " Warning: the disk log is incomplete."
             level = "error"
@@ -274,7 +299,10 @@ class RenderController(QObject):
         self._shutdown_started = False
         blocked = summary is None or getattr(summary, "cleanup_unknown", False)
         self._state = "cleanup_unknown" if blocked else "idle"
-        self._view.reset_progress()  # finalize the bar (BL-22) + restore determinate (BL-24)
+        if summary is None:
+            self._view.reset_progress()
+        else:
+            self._view.set_progress(summary.total - summary.cancelled, summary.total)
         self._view.set_controls_enabled(True)
         self._view.set_rerun_enabled(not blocked and bool(self._view.rerunnable_scene_keys()))
         self._view.set_button_mode("cleanup_unknown" if blocked else "start")
@@ -372,6 +400,22 @@ class RenderController(QObject):
         # the scene list/selection never desyncs from the input folder.
         self.on_input_chosen(self._view.input_folder())
 
+    def _on_input_text_changed(self):
+        # Invalidate immediately, including a scan finishing between keystrokes.
+        self._discovery_seq += 1
+        self._discovery_pending = False
+        self._discovery_folder = None
+        self._view.set_scene_items([])
+        self._view.set_rerun_enabled(False)
+        self._view.set_status("Finish entering the input folder to discover its scenes.")
+
+    def _refresh_changed_input(self):
+        path = self._view.input_folder()
+        if self._discovery_folder == (os.path.abspath(path) if path else ""):
+            return False
+        self.on_input_chosen(path)
+        return True
+
     def on_input_chosen(self, path):
         # Every call invalidates any older pending discovery task first, then
         # resolves to an absolute path so discovered file paths survive a launch
@@ -386,6 +430,10 @@ class RenderController(QObject):
         if path:
             path = os.path.abspath(path)
             self._view.set_input_folder(path)
+        if path != self._discovery_folder:
+            self._view.set_scene_items([])
+            self._view.set_rerun_enabled(False)
+        self._discovery_folder = path
         # Distinguish a missing path, a file, and an empty/no-scenes folder instead of
         # collapsing all of them to "No Python files" (BL-10). Short-circuit before
         # submitting discovery so the four cases get honest, distinct messages.
@@ -426,6 +474,7 @@ class RenderController(QObject):
             # An exception escaping this slot would abort the process (qFatal), and a
             # stuck "pending" would block every later render. Report it in-band.
             self._discovery_pending = False
+            self._discovery_scan_error = str(exc)
             self._view.set_status(f"Could not start scene discovery: {exc}", level="error")
 
     def _on_discovery_finished(self, result):
@@ -551,6 +600,12 @@ class RenderController(QObject):
     def _on_copy_command(self):
         # Copy the exact manim command(s) for the selected scenes so the user can
         # run/debug them by hand (uses the current resolution/engine/output).
+        if self._refresh_changed_input():
+            return
+        blocked = self._discovery_block_reason()
+        if blocked:
+            self._view.set_status(blocked, level="error")
+            return
         selected = self._view.selected_scenes()
         if not selected:
             self._view.set_status("Select a scene to copy its command.", level="error")
@@ -565,15 +620,30 @@ class RenderController(QObject):
         resolution_flag = self._config.resolutions[resolution_index].flag
         engine_flag = self._config.engines[engine_index].renderer_flag
         output = os.path.abspath(self._view.output_folder() or "output")  # paste-safe (BL-06)
+        try:
+            output = copied_batch_directory(output)
+        except OSError as exc:
+            self._view.set_status(f"Cannot inspect output folder: {exc}", level="error")
+            return
+        jobs = build_jobs(selected)
+        collisions = media_output_collisions(jobs)
+        if collisions:
+            self._view.set_status(
+                _media_output_collision_message(collisions, self._view.input_folder()),
+                level="error",
+            )
+            return
         commands = [
             display_command(build_command(job, resolution_flag, output, engine_flag))
-            for job in build_jobs(selected)
+            for job in jobs
         ]
         self._view.copy_to_clipboard("\n".join(commands))
         self._view.set_status(f"Copied {len(commands)} command(s) to the clipboard.")
 
     def _on_rerun_failed(self):
         if self._state != "idle":
+            return
+        if self._refresh_changed_input():
             return
         blocked = self._discovery_block_reason()
         if blocked:
@@ -585,7 +655,7 @@ class RenderController(QObject):
             self._view.set_status("No failed or cancelled scenes to rerun.")
             return
         self._view.select_only(set(keys))
-        self.start_render()
+        self.start_render(retry=True)
 
     def _on_log_file_ready(self, path):
         self._render_log_path = path
@@ -686,7 +756,14 @@ class RenderController(QObject):
                 "Output folder doesn't exist yet - it will be created when you render."
             )
             return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.abspath(output_folder)))
+        folder = os.path.abspath(output_folder)
+        if folder == self._output_root and self._batch_directory:
+            folder = self._batch_directory
+        QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+
+    def _on_open_artifact(self, path):
+        if not os.path.isfile(path) or not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
+            self._view.set_status(f"Cannot open rendered output: {path}", level="error")
 
     def _show_startup_guidance(self):
         # Cold start (or any launch with no input folder yet): guide the user instead
@@ -779,7 +856,8 @@ def _media_output_collision_message(collisions, input_folder):
     detail = "; ".join(groups)
     return (
         f"Selected scenes would overwrite the same media output: {detail}. "
-        "Rename a source file or scene class, or render the conflicting scenes separately."
+        "Rename a source file or scene class, or render the conflicting scenes separately "
+        "into distinct batch folders."
     )
 
 

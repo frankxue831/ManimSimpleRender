@@ -132,13 +132,11 @@ def emit_diagram(beat, storyboard):
     # Provenance as soon as the stage is up (before edge-by-edge VO and motion),
     # so the badge is a continuous product signature, not a late decoration.
     if dia.claims:
-        commit = storyboard.source.commit
-        badge = f"verified @ {commit}" if commit else "verified"
         setup.extend(
             badge_lines(
                 "provenance",
                 cite_basename(dia.claims[0].cite),
-                badge,
+                storyboard.source.citation_badge,
                 theme.accent_confirmed,
             )
         )

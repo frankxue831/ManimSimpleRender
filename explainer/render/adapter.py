@@ -28,12 +28,12 @@ from app.render.command_builder import build_command, manim_available
 from app.render.diagnostics import DiagnosticTimeline, exception_type, utc_timestamp
 from app.render.implementation import write_implementation_manifest
 from app.render.jobs import RenderJob
-from app.render.quality import quality_flag_for_height
+from app.render.frame_rate import validate_fps
 from app.render.runner import RenderRunner
 
 from explainer.cite.verifier import verify_storyboard
 from explainer.codegen.manim_codegen import generate_scene
-from explainer.storyboard.model import load_storyboard
+from explainer.storyboard.model import load_storyboard, resolution_settings
 
 _HERE = os.path.dirname(os.path.abspath(__file__))  # explainer/render
 REPO_ROOT = os.path.dirname(os.path.dirname(_HERE))  # repo root
@@ -204,10 +204,7 @@ def resolution_to_quality(resolution, fallback="-qm"):
     (``app.render.quality``); unknown or empty resolutions return ``fallback``
     (pass ``None`` to detect unknowns, as the CLI does).
     """
-    height = str(resolution or "").split("p", 1)[0].strip()
-    if not height.isdecimal():
-        return fallback
-    return quality_flag_for_height(int(height), fallback=fallback)
+    return resolution_settings(resolution, fallback)[0]
 
 
 class CitationGateError(Exception):
@@ -231,12 +228,13 @@ class RenderError(Exception):
         super().__init__(message)
 
 
-def render_storyboard(storyboard_path, out_path, quality=None, lang="en", on_log=None):
+def render_storyboard(storyboard_path, out_path, quality=None, lang="en", on_log=None, *, fps=None):
     """Verify, generate, and render ``storyboard_path`` to ``out_path`` (an mp4).
 
     ``quality`` is a manim flag (``-ql/-qm/-qh/-qp/-qk``); when ``None`` it is derived
     from the storyboard's ``theme.resolution`` (so a ``1080p30`` theme renders at
-    ``-qh`` by default). Raises :class:`CitationGateError` if any cite fails, or
+    ``-qh --fps 30`` by default). Explicit quality without an FPS uses its preset rate.
+    Raises :class:`CitationGateError` if any cite fails, or
     :class:`RenderError` if manim is not installed (nothing is written) or the
     render produces no video (the generated scene is kept for debugging).
 
@@ -247,7 +245,10 @@ def render_storyboard(storyboard_path, out_path, quality=None, lang="en", on_log
     """
     storyboard = load_storyboard(storyboard_path)
     if quality is None:
-        quality = resolution_to_quality(storyboard.theme.resolution)
+        quality, theme_fps = resolution_settings(storyboard.theme.resolution)
+        if fps is None:
+            fps = theme_fps
+    validate_fps(fps)
 
     failures = verify_storyboard(storyboard)
     if failures:
@@ -296,7 +297,7 @@ def render_storyboard(storyboard_path, out_path, quality=None, lang="en", on_log
 
             media_dir = os.path.join(workdir, "media")
             job = RenderJob(scene_file, SCENE_NAME)
-            command = build_command(job, quality, media_dir)
+            command = build_command(job, quality, media_dir, fps=fps)
 
             env = os.environ.copy()
             previous = env.get("PYTHONPATH", "")

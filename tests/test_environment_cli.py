@@ -10,21 +10,65 @@ from app.environment.__main__ import inspect_environment, main
 
 
 class AgentPreflightTests(unittest.TestCase):
-    def probe(self, missing=(), broken=(), require_latex=False, manim=True):
+    def probe(
+        self,
+        missing=(),
+        broken=(),
+        require_latex=False,
+        manim=True,
+        require_trace=False,
+        traced_version="0.22.1",
+    ):
         def which(name):
             return None if name in missing else "/tools/" + name
 
         def run(argv, timeout):
+            if argv[1:3] == ["-I", "-c"]:
+                return subprocess.CompletedProcess(argv, 0, traced_version + "\n", "")
             name = argv[0].split("/")[-1]
             return subprocess.CompletedProcess(argv, 1 if name in broken else 0, "1.2.3", "")
 
-        return inspect_environment(require_latex, which, run, lambda _: object() if manim else None)
+        return inspect_environment(
+            require_latex,
+            which,
+            run,
+            lambda _: object() if manim else None,
+            require_frame_tracing=require_trace,
+        )
+
+    def test_frame_tracing_requires_exact_version_in_isolated_interpreter(self):
+        self.assertTrue(self.probe(require_trace=True)["ok"])
+        for version in ("0.20.1", "0.22.1rc1", ""):
+            with self.subTest(version=version):
+                self.assertEqual(
+                    self.probe(require_trace=True, traced_version=version)["blockers"],
+                    ["frame_tracing"],
+                )
+                self.assertTrue(self.probe(traced_version=version)["ok"])
 
     def test_ready_without_build_metadata(self):
         result = self.probe(missing=("pkg-config", "latex", "dvisvgm"))
         self.assertTrue(result["ok"])
         self.assertEqual(result["render_smoke_test"], "not_run")
         self.assertEqual(result["build_diagnostics"][0]["status"], "warning")
+
+    def test_cold_manim_import_has_a_longer_bounded_budget_than_media_tools(self):
+        def cold_start(argv, timeout):
+            if argv[0] == sys.executable:
+                if timeout < 20:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                self.assertLessEqual(timeout, 60)
+            else:
+                self.assertEqual(timeout, 15)
+            return subprocess.CompletedProcess(argv, 0, "0.22.1", "")
+
+        report = inspect_environment(
+            run=cold_start,
+            which=lambda n: "/bin/" + n,
+            find_spec=lambda _: object(),
+            require_frame_tracing=True,
+        )
+        self.assertTrue(report["ok"], report["blockers"])
 
     def test_missing_manim(self):
         result = self.probe(manim=False)

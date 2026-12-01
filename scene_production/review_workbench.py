@@ -480,7 +480,7 @@ def _next_review_index(review_dir):
     return highest + 1
 
 
-def _normalize_findings(raw_findings):
+def _normalize_findings(raw_findings, duration):
     if raw_findings is None:
         return []
     if not isinstance(raw_findings, list) or len(raw_findings) > 100:
@@ -512,6 +512,8 @@ def _normalize_findings(raw_findings):
             t = item["time_seconds"]
             if type(t) not in (int, float) or not math.isfinite(t) or t < 0:
                 raise ValueError("finding time_seconds must be a finite nonnegative number")
+            if duration is not None and t > duration:
+                raise ValueError(f"finding time_seconds exceeds the target duration ({duration}s)")
             finding["time_seconds"] = t
         normalized.append(finding)
     return normalized
@@ -575,7 +577,7 @@ def _annotate_finding_positions(finding, baseline_segments, candidate_segments, 
         and [s["label"] for s in baseline_segments] == [s["label"] for s in candidate_segments]
     )
     if same_order and base_seg is not None:
-        seg_index = [s["label"] for s in baseline_segments].index(base_seg["label"])
+        seg_index = baseline_segments.index(base_seg)
         cand_seg = candidate_segments[seg_index]
         offset = orig_time - base_seg["start"]
         base_dur = base_seg["end"] - base_seg["start"]
@@ -651,7 +653,8 @@ class ReviewCase:
             raise ValueError("reviewer is required")
         if type(scope) is not str or not scope.strip():
             raise ValueError("scope is required")
-        findings = _normalize_findings(data.get("findings"))
+        target = self.payload["videos"][self.payload["target_role"]]
+        findings = _normalize_findings(data.get("findings"), target["duration_seconds"])
         addressed = _normalize_addressed(
             data.get("addressed"), self.previous_finding_ids, self.claimed_addressed
         )
@@ -865,6 +868,9 @@ def _build_case(document, review_dir, *, strict_probe, require_run_dir, root=Non
 
     def _public_video(ver, primary_time):
         primary_still = _closest_still(ver["stills"], primary_time)
+        duration = ver["receipt_data"].get("video_duration_seconds")
+        if type(duration) not in (int, float) or not 0 < duration < math.inf:
+            duration = ver["segments"][-1]["end"] if ver["segments"] else None
         return {
             "url": f"/media/{ver['role']}.mp4",
             "sha256": ver["video_entry"]["sha256"],
@@ -885,6 +891,7 @@ def _build_case(document, review_dir, *, strict_probe, require_run_dir, root=Non
                 for sh in ver["sheets"]
             ],
             "segments": ver["segments"],
+            "duration_seconds": duration,
             "silence_verified": ver["silence_verified"],
         }
 

@@ -6,7 +6,7 @@
 #
 # No meta.source.commit: the example lives in the repo it cites, so any pinned
 # commit would stop matching HEAD on the next commit. Without a pin the gate reads
-# the cited lines from disk and the on-screen badge says "verified" (no commit).
+# the cited lines from disk and the on-screen badge says "source tokens matched" (no commit).
 #
 # Plot opt-ins: `numbers: true` on an axis labels its ticks; `region: N` on an
 # annotation draws it with code region N's highlight and narration (untied ones draw

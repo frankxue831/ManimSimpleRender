@@ -2,6 +2,7 @@
 
 import importlib.util
 import unittest
+from dataclasses import replace
 
 from explainer.codegen.manim_codegen import generate_scene
 from explainer.storyboard.model import (
@@ -124,9 +125,13 @@ class DiagramFullEmitTests(unittest.TestCase):
             claims=(Claim(cite="f.py:1", evidence=("x",)),),
         )
         src = generate_scene(_sb(dia))
-        self.assertIn("verified @ abcd123", src)
+        self.assertIn("source tokens matched @ abcd123", src)
         self.assertIn("simplified", src)
         self.assertIn("#3FB950", src)  # theme.accent_confirmed, not a hardcoded drift
+        board = _sb(dia)
+        local = generate_scene(replace(board, source=replace(board.source, allow_dirty=True)))
+        self.assertIn("source tokens matched in working tree", local)
+        self.assertNotIn("source tokens matched @ abcd123", local)
 
     def test_provenance_fades_in_before_motion(self):
         dia = Diagram(

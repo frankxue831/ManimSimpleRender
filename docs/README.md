@@ -21,7 +21,7 @@ Python code, because rendering executes Python with your privileges), and a *rec
 
 | Goal | Input | Result | Guide |
 | --- | --- | --- | --- |
-| Select and batch-render scenes in a desktop window | Trusted `Scene` folder | Rendered videos, per-scene results, and batch logs | [Desktop GUI](../README.md#also-in-this-repo-desktop-gui) |
+| Select and batch-render scenes in a desktop window | Trusted `Scene` folder | Movies or still images, per-scene results, and batch logs | [Desktop GUI](../README.md#also-in-this-repo-desktop-gui) |
 | Explain source code with citations and narration | Source repository and storyboard YAML (or `--repo`, `--focus` lines, and `--topic` for `explainer plan`) | Drafted YAML, citation/codegen checks, or narrated video | [Explainer](../README.md#explainer-explainer) |
 | Make a silent schematic draft | Concept JSON | Generated `Scene`, silent video, and receipt | [Concept rendering](concept-render.md) |
 | Render and check a hand-authored `Scene` | Trusted `Scene` and inspection timeline | Video, sampled PNGs, receipt, and diagnostics | [Scene production](scene-production.md) |
@@ -46,8 +46,9 @@ Output isolation varies by interface: `scene-production`, `concept_render`, and
 `revision capture` create fresh subdirectories under an output root; `agent` and
 `portable unpack` require a nonexistent destination directory; `portable export` requires
 a nonexistent output `.zip`; `revision apply`/`restore` update declared project files in
-place; and `explainer render`/`plan` (`-o`) and the Desktop GUI's `--media_dir` can
-overwrite existing outputs in a reused destination.
+place; and `explainer render`/`plan` (`-o`) can overwrite existing outputs in a
+reused destination. The Desktop GUI reserves an empty output folder for its first
+batch and creates a fresh batch subdirectory when the folder is occupied.
 
 ## Extend, review, or diagnose a run
 

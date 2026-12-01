@@ -36,7 +36,12 @@ for production:
 python -m app.environment --json
 # If the scene uses default Tex/MathTex:
 python -m app.environment --json --require-latex
+# If the render will use --record-scene-frames for revision auditing:
+python -m app.environment --json --require-frame-tracing
 ```
+
+On a fresh environment the CLI allows up to 60 seconds for each Manim startup
+probe. The isolated version check runs when frame tracing is requested.
 
 Exit 0 means the version/import probes passed, 1 means a runtime blocker, and
 2 means invalid CLI usage. The JSON includes `interpreter`, `blockers`,
